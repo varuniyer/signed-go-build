@@ -1,3 +1,3 @@
-module verity-disk-builder
+module signed-go-build
 
 go 1.27

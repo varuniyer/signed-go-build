@@ -8,7 +8,7 @@ import (
 	"path"
 	"syscall"
 
-	"verity-disk-builder/fileattributes"
+	"signed-go-build/fileattributes"
 )
 
 type ownerIDs struct {

@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"verity-disk-builder/registry"
+	"signed-go-build/registry"
 )
 
 // resultFile is the name of the file in a built stage's directory that holds its result.

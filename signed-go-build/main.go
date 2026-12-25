@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"verity-disk-builder/aws"
-	"verity-disk-builder/signedbuild"
+	"signed-go-build/aws"
+	"signed-go-build/signedbuild"
 )
 
 const usage = "Run the program as: signed-go-build publish|fetch -region R -bucket B -key K -name N [flags] FILE"

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"verity-disk-builder/aws"
+	"signed-go-build/aws"
 )
 
 // A fakeAWS answers KMS with one key and S3 with the objects it holds.

@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"verity-disk-builder/signedbuild"
+	"signed-go-build/signedbuild"
 )
 
 func TestEachChangedInputPutsABuildOutOfDate(t *testing.T) {

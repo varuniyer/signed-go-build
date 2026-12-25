@@ -1,6 +1,6 @@
-# verity-disk-builder
+# signed-go-build
 
-verity-disk-builder builds OS images with Go's standard library. It builds the stages of [sealed-Go-Linux](https://github.com/varuniyer/sealed-Go-Linux)'s image, and runs each stage's commands under [confined](https://github.com/varuniyer/confined).
+signed-go-build builds OS images with Go's standard library. It builds the stages of [sealed-Go-Linux](https://github.com/varuniyer/sealed-Go-Linux)'s image, and runs each stage's commands under [confined](https://github.com/varuniyer/confined).
 
 ## Quickstart
 

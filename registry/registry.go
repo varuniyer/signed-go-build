@@ -22,8 +22,8 @@ import (
 	"strings"
 	"time"
 
-	"verity-disk-builder/digest"
-	"verity-disk-builder/fileattributes"
+	"signed-go-build/digest"
+	"signed-go-build/fileattributes"
 )
 
 // responseLimit bounds a manifest or signature payload, each of which is read into memory.

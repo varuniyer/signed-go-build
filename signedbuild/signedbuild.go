@@ -14,8 +14,8 @@ import (
 	"path/filepath"
 	"time"
 
-	"verity-disk-builder/aws"
-	"verity-disk-builder/digest"
+	"signed-go-build/aws"
+	"signed-go-build/digest"
 )
 
 // A Statement says what a build's file was built from. Its signature covers its JSON bytes.

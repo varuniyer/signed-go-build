@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"verity-disk-builder/digest"
+	"signed-go-build/digest"
 )
 
 // ErrMissing reports an object that the bucket lacks, and ErrExists a create of one that it holds.
