@@ -42,17 +42,16 @@ var key, _ = rsa.GenerateKey(rand.Reader, 2048)
 
 // pullFrom serves an image whose signatures signer makes over the digest and identity that sign returns,
 // and pulls it trusting key.
-func pullFrom(t *testing.T, signer *rsa.PrivateKey, sign func(digest string) (string, string), corrupt bool, layers ...[]byte) (string, error) {
+func pullFrom(t *testing.T, signer *rsa.PrivateKey, sign func(manifestDigest string) (string, string), corrupt bool, layers ...[]byte) (string, error) {
 	files := map[string][]byte{}
 	add := func(data []byte) descriptor {
-		sum := sha256.Sum256(data)
-		blob := descriptor{Digest: digestOf(sum[:]), Size: int64(len(data))}
+		blob := descriptor{Digest: digestOf(data), Size: int64(len(data))}
 		files["/blobs/"+blob.Digest], files["/manifests/"+blob.Digest] = data, data
 		return blob
 	}
 	signFor := func(subject string) {
-		digest, identity := sign(subject)
-		payload := fmt.Appendf(nil, `{"critical":{"identity":{"docker-reference":%q},"image":{"docker-manifest-digest":%q},"type":"cosign container image signature"}}`, identity, digest)
+		manifestDigest, identity := sign(subject)
+		payload := fmt.Appendf(nil, `{"critical":{"identity":{"docker-reference":%q},"image":{"docker-manifest-digest":%q},"type":"cosign container image signature"}}`, identity, manifestDigest)
 		sum := sha256.Sum256(payload)
 		signature, _ := rsa.SignPKCS1v15(nil, signer, crypto.SHA256, sum[:])
 		blob := add(payload)
@@ -94,7 +93,9 @@ func pullFrom(t *testing.T, signer *rsa.PrivateKey, sign func(digest string) (st
 	return directory, err
 }
 
-func signsDigestAndTag(digest string) (string, string) { return digest, "example/image:latest" }
+func signsDigestAndTag(manifestDigest string) (string, string) {
+	return manifestDigest, "example/image:latest"
+}
 
 func TestPullAppliesLayers(t *testing.T) {
 	directory, err := pullFrom(t, key, signsDigestAndTag, false,
@@ -120,7 +121,7 @@ func TestPullRefuses(t *testing.T) {
 		layer   []byte
 	}{
 		"another digest":      {func(string) (string, string) { return "sha256:00", "example/image:latest" }, false, plain},
-		"another identity":    {func(digest string) (string, string) { return digest, "example/image:old" }, false, plain},
+		"another identity":    {func(manifestDigest string) (string, string) { return manifestDigest, "example/image:old" }, false, plain},
 		"a changed blob":      {signsDigestAndTag, true, plain},
 		"a parent path":       {signsDigestAndTag, false, tarGzip(entry{name: "../escape", typeflag: tar.TypeReg})},
 		"a link outside":      {signsDigestAndTag, false, tarGzip(entry{name: "l", link: outside, typeflag: tar.TypeSymlink}, entry{name: "l/escape", typeflag: tar.TypeReg})},

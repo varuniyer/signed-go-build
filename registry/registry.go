@@ -9,7 +9,6 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -23,6 +22,7 @@ import (
 	"strings"
 	"time"
 
+	"verity-disk-builder/digest"
 	"verity-disk-builder/fileattributes"
 )
 
@@ -53,7 +53,11 @@ type repository struct {
 	key       *rsa.PublicKey
 }
 
-func digestOf(sum []byte) string { return "sha256:" + hex.EncodeToString(sum) }
+const digestPrefix = "sha256:"
+
+func digestOf(data []byte) string { return prefixed(digest.Of(data)) }
+
+func prefixed(hexadecimal string) string { return digestPrefix + hexadecimal }
 
 func (r repository) open(endpoint string) (io.ReadCloser, error) {
 	request, err := http.NewRequest("GET", r.url+endpoint, nil)
@@ -92,14 +96,13 @@ func (r repository) signedManifest(reference, tag string) (manifest, string, err
 	if err != nil {
 		return parsed, "", err
 	}
-	sum := sha256.Sum256(data)
-	digest := digestOf(sum[:])
-	if strings.HasPrefix(reference, "sha256:") && digest != reference {
-		return parsed, "", fmt.Errorf("The manifest %s has the digest %s.", reference, digest)
+	manifestDigest := digestOf(data)
+	if strings.HasPrefix(reference, digestPrefix) && manifestDigest != reference {
+		return parsed, "", fmt.Errorf("The manifest %s has the digest %s.", reference, manifestDigest)
 	}
 	// The signature is the one cosign stores under the digest's own tag, over a payload that names both.
 	identity := r.name + ":" + tag
-	signatureData, err := r.read("/manifests/" + strings.Replace(digest, ":", "-", 1) + ".sig")
+	signatureData, err := r.read("/manifests/" + strings.Replace(manifestDigest, ":", "-", 1) + ".sig")
 	if err != nil {
 		return parsed, "", err
 	}
@@ -136,15 +139,15 @@ func (r repository) signedManifest(reference, tag string) (manifest, string, err
 			return parsed, "", err
 		}
 		critical := signed.Critical
-		if critical.Type == "cosign container image signature" && critical.Image.Digest == digest && critical.Identity.Reference == identity {
+		if critical.Type == "cosign container image signature" && critical.Image.Digest == manifestDigest && critical.Identity.Reference == identity {
 			verified = true
 			break
 		}
 	}
 	if !verified {
-		return parsed, "", fmt.Errorf("The registry lacks a signature under the key that names %s as %s.", digest, identity)
+		return parsed, "", fmt.Errorf("The registry lacks a signature under the key that names %s as %s.", manifestDigest, identity)
 	}
-	return parsed, digest, json.Unmarshal(data, &parsed)
+	return parsed, manifestDigest, json.Unmarshal(data, &parsed)
 }
 
 func (r repository) pull(tag, directory string) (environment []string, failure error) {
@@ -161,17 +164,16 @@ func (r repository) pull(tag, directory string) (environment []string, failure e
 	if chosen == nil {
 		return nil, errors.New("The index lacks a linux/arm64 manifest.")
 	}
-	image, digest, err := r.signedManifest(chosen.Digest, tag)
+	image, manifestDigest, err := r.signedManifest(chosen.Digest, tag)
 	if err != nil {
 		return nil, err
 	}
-	log.Printf("The image digest %s passed verification.", digest)
+	log.Printf("The image digest %s passed verification.", manifestDigest)
 	data, err := r.read("/blobs/" + image.Config.Digest)
 	if err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256(data)
-	if digestOf(sum[:]) != image.Config.Digest {
+	if digestOf(data) != image.Config.Digest {
 		return nil, fmt.Errorf("The image configuration differs from its digest %s.", image.Config.Digest)
 	}
 	var configuration struct {
@@ -229,7 +231,7 @@ func (r repository) pull(tag, directory string) (environment []string, failure e
 		if err != nil {
 			return nil, err
 		}
-		if size != layer.Size || digestOf(hash.Sum(nil)) != layer.Digest {
+		if size != layer.Size || prefixed(digest.Hex(hash.Sum(nil))) != layer.Digest {
 			return nil, fmt.Errorf("The layer %s differs from its size or digest.", layer.Digest)
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
