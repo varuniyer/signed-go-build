@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -69,6 +70,7 @@ func pullFrom(t *testing.T, signer *rsa.PrivateKey, sign func(digest string) (st
 			files["/blobs/"+blob.Digest] = append([]byte{}, tarGzip(entry{name: "other", typeflag: tar.TypeReg})...)
 		}
 	}
+	image.Config = add([]byte(`{"config":{"Env":["A=1"]}}`))
 	data, _ := json.Marshal(image)
 	platformImage := add(data)
 	platformImage.Platform.OS, platformImage.Platform.Architecture = "linux", "arm64"
@@ -85,7 +87,11 @@ func pullFrom(t *testing.T, signer *rsa.PrivateKey, sign func(digest string) (st
 	}))
 	t.Cleanup(server.Close)
 	directory := filepath.Join(t.TempDir(), "tree")
-	return directory, repository{server.Client(), server.URL, "example/image", &key.PublicKey}.pull("latest", directory)
+	environment, err := repository{server.Client(), server.URL, "example/image", &key.PublicKey}.pull("latest", directory)
+	if err == nil && !slices.Equal(environment, []string{"A=1"}) {
+		t.Errorf("The environment is %q, and the image states A=1.", environment)
+	}
+	return directory, err
 }
 
 func signsDigestAndTag(digest string) (string, string) { return digest, "example/image:latest" }

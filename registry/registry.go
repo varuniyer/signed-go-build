@@ -40,6 +40,7 @@ type descriptor struct {
 }
 
 type manifest struct {
+	Config    descriptor   `json:"config"`
 	Manifests []descriptor `json:"manifests"`
 	Layers    []descriptor `json:"layers"`
 }
@@ -148,10 +149,10 @@ func (r repository) signedManifest(reference, tag string) (manifest, string, err
 	return parsed, digest, json.Unmarshal(data, &parsed)
 }
 
-func (r repository) pull(tag, directory string) (failure error) {
+func (r repository) pull(tag, directory string) (environment []string, failure error) {
 	index, _, err := r.signedManifest(tag, tag)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var chosen *descriptor
 	for _, candidate := range index.Manifests {
@@ -160,15 +161,31 @@ func (r repository) pull(tag, directory string) (failure error) {
 		}
 	}
 	if chosen == nil {
-		return errors.New("The index lacks a linux/arm64 manifest.")
+		return nil, errors.New("The index lacks a linux/arm64 manifest.")
 	}
 	image, digest, err := r.signedManifest(chosen.Digest, tag)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	log.Printf("The image digest %s passed verification.", digest)
+	data, err := r.read("/blobs/" + image.Config.Digest)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if digestOf(sum[:]) != image.Config.Digest {
+		return nil, fmt.Errorf("The image configuration differs from its digest %s.", image.Config.Digest)
+	}
+	var configuration struct {
+		Config struct {
+			Env []string
+		} `json:"config"`
+	}
+	if err := json.Unmarshal(data, &configuration); err != nil {
+		return nil, err
+	}
 	if err := os.Mkdir(directory, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	// A failure removes the directory, so that later steps see the image only when it is complete.
 	defer func() {
@@ -179,7 +196,7 @@ func (r repository) pull(tag, directory string) (failure error) {
 	// os.Root refuses every path that leaves the directory, through a link too.
 	root, err := os.OpenRoot(directory)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.Close()
 	// A directory takes its owner and mode after the last layer, because a read-only mode would stop later entries.
@@ -194,35 +211,35 @@ func (r repository) pull(tag, directory string) (failure error) {
 	}
 	for _, layer := range image.Layers {
 		if layer.MediaType != "application/vnd.oci.image.layer.v1.tar+gzip" {
-			return fmt.Errorf("The package reads OCI tar+gzip layers alone, and this layer has the type %s.", layer.MediaType)
+			return nil, fmt.Errorf("The package reads OCI tar+gzip layers alone, and this layer has the type %s.", layer.MediaType)
 		}
 		file, err := os.CreateTemp("", "layer")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		defer file.Close()
 		if err := os.Remove(file.Name()); err != nil {
-			return err
+			return nil, err
 		}
 		body, err := r.open("/blobs/" + layer.Digest)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		hash := sha256.New()
 		size, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(body, layer.Size+1))
 		body.Close()
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if size != layer.Size || digestOf(hash.Sum(nil)) != layer.Digest {
-			return fmt.Errorf("The layer %s differs from its size or digest.", layer.Digest)
+			return nil, fmt.Errorf("The layer %s differs from its size or digest.", layer.Digest)
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return err
+			return nil, err
 		}
 		compressed, err := gzip.NewReader(file)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		entries := tar.NewReader(compressed)
 		// written holds what this layer made and each directory above it, which an opaque whiteout keeps.
@@ -233,7 +250,7 @@ func (r repository) pull(tag, directory string) (failure error) {
 				break
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
 			name := path.Clean(strings.TrimPrefix(header.Name, "/"))
 			if name == "." {
@@ -241,7 +258,7 @@ func (r repository) pull(tag, directory string) (failure error) {
 			}
 			parent, base := path.Dir(name), path.Base(name)
 			if err := root.MkdirAll(parent, 0o755); err != nil {
-				return err
+				return nil, err
 			}
 			if base == ".wh..wh..opq" {
 				var lowerEntries []string
@@ -251,21 +268,21 @@ func (r repository) pull(tag, directory string) (failure error) {
 					}
 					return err
 				}); err != nil {
-					return err
+					return nil, err
 				}
 				for _, target := range lowerEntries {
 					if err := remove(target); err != nil {
-						return err
+						return nil, err
 					}
 				}
 				continue
 			}
 			if erased, ok := strings.CutPrefix(base, ".wh."); ok {
 				if erased == "" || erased == "." || erased == ".." {
-					return fmt.Errorf("The whiteout %s lacks an entry name.", name)
+					return nil, fmt.Errorf("The whiteout %s lacks an entry name.", name)
 				}
 				if err := remove(path.Join(parent, erased)); err != nil {
-					return err
+					return nil, err
 				}
 				continue
 			}
@@ -274,64 +291,64 @@ func (r repository) pull(tag, directory string) (failure error) {
 			}
 			if info, err := root.Lstat(name); err == nil && !(info.IsDir() && header.Typeflag == tar.TypeDir) {
 				if err := remove(name); err != nil {
-					return err
+					return nil, err
 				}
 			}
 			switch header.Typeflag {
 			case tar.TypeDir:
 				if err := root.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-					return err
+					return nil, err
 				}
 				directories[name] = header
 			case tar.TypeSymlink:
 				if err := root.Symlink(header.Linkname, name); err != nil {
-					return err
+					return nil, err
 				}
 				if err := setOwnerAndMode(root, name, header); err != nil {
-					return err
+					return nil, err
 				}
 			case tar.TypeLink:
 				if err := root.Link(path.Clean(header.Linkname), name); err != nil {
-					return err
+					return nil, err
 				}
 			case tar.TypeReg:
 				made, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				defer made.Close()
 				if _, err := io.Copy(made, entries); err != nil {
-					return err
+					return nil, err
 				}
 				if err := setOwnerAndMode(root, name, header); err != nil {
-					return err
+					return nil, err
 				}
 				// A change of owner clears a file capability, so the capability is set afterwards, on the open file.
 				if capability, ok := header.PAXRecords["SCHILY.xattr.security.capability"]; ok && runsAsRoot {
 					if err := syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", made.Fd()), "security.capability", []byte(capability), 0); err != nil {
-						return err
+						return nil, err
 					}
 				}
 				if err := made.Close(); err != nil {
-					return err
+					return nil, err
 				}
 				if err := root.Chtimes(name, time.Time{}, header.ModTime); err != nil {
-					return err
+					return nil, err
 				}
 			default:
 				log.Printf("The package skipped %s, an entry of type %c.", name, header.Typeflag)
 			}
 		}
 		if err := file.Close(); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for name, header := range directories {
 		if err := setOwnerAndMode(root, name, header); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return configuration.Config.Env, nil
 }
 
 func setOwnerAndMode(root *os.Root, name string, header *tar.Header) error {
@@ -346,19 +363,20 @@ func setOwnerAndMode(root *os.Root, name string, header *tar.Header) error {
 	return root.Chmod(name, header.FileInfo().Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))
 }
 
-// Pull unpacks the image "registry/repository:tag", signed under the PEM public key, into a new directory.
-func Pull(image string, publicKey []byte, directory string) error {
+// Pull unpacks the image "registry/repository:tag", signed under the PEM public key, into a new directory,
+// and returns the environment that the image's configuration states.
+func Pull(image string, publicKey []byte, directory string) ([]string, error) {
 	block, _ := pem.Decode(publicKey)
 	if block == nil {
-		return errors.New("The public key lacks a PEM block.")
+		return nil, errors.New("The public key lacks a PEM block.")
 	}
 	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	key, ok := parsed.(*rsa.PublicKey)
 	if !ok {
-		return errors.New("The key must be an RSA key.")
+		return nil, errors.New("The key must be an RSA key.")
 	}
 	name, tag, _ := strings.Cut(image, ":")
 	host, repositoryPath, _ := strings.Cut(name, "/")
