@@ -1,12 +1,17 @@
-// Package fileattributes gives a file in a tree its owner, mode, and capability.
+// Package fileattributes makes files in a tree and gives entries their owners, modes, and capabilities.
 package fileattributes
 
 import (
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"syscall"
+	"time"
 )
+
+// Capability is the extended attribute that holds a file capability.
+const Capability = "security.capability"
 
 // Set gives the entry its attributes. Only root sets owners and capabilities, and a link takes its owner alone.
 func Set(root *os.Root, name string, ownerUser, ownerGroup int, mode fs.FileMode, capability []byte) error {
@@ -31,5 +36,25 @@ func Set(root *os.Root, name string, ownerUser, ownerGroup int, mode fs.FileMode
 		return err
 	}
 	defer file.Close()
-	return syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", file.Fd()), "security.capability", capability, 0)
+	return syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", file.Fd()), Capability, capability, 0)
+}
+
+// Create makes a new regular file with the content and the attributes. The file takes the given
+// modification time, because the make program compares those times.
+func Create(root *os.Root, name string, content io.Reader, ownerUser, ownerGroup int, mode fs.FileMode, capability []byte, modified time.Time) error {
+	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := io.Copy(file, content); err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := Set(root, name, ownerUser, ownerGroup, mode, capability); err != nil {
+		return err
+	}
+	return root.Chtimes(name, time.Time{}, modified)
 }

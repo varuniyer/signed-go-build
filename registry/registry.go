@@ -310,25 +310,11 @@ func (r repository) pull(tag, directory string) (environment []string, failure e
 					return nil, err
 				}
 			case tar.TypeReg:
-				made, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-				if err != nil {
-					return nil, err
-				}
-				defer made.Close()
-				if _, err := io.Copy(made, entries); err != nil {
-					return nil, err
-				}
 				var capability []byte
-				if record, ok := header.PAXRecords["SCHILY.xattr.security.capability"]; ok {
+				if record, ok := header.PAXRecords["SCHILY.xattr."+fileattributes.Capability]; ok {
 					capability = []byte(record)
 				}
-				if err := fileattributes.Set(root, name, header.Uid, header.Gid, header.FileInfo().Mode(), capability); err != nil {
-					return nil, err
-				}
-				if err := made.Close(); err != nil {
-					return nil, err
-				}
-				if err := root.Chtimes(name, time.Time{}, header.ModTime); err != nil {
+				if err := fileattributes.Create(root, name, entries, header.Uid, header.Gid, header.FileInfo().Mode(), capability, header.ModTime); err != nil {
 					return nil, err
 				}
 			default:
