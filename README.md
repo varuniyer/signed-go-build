@@ -8,7 +8,7 @@ You need Go 1.27 or newer, AWS credentials, an S3 bucket, an `ECC_NIST_P256` KMS
 
 1. Build the program from a clean checkout:
    ```
-   go build -o /usr/local/bin/signed-go-build ./signed-go-build
+   go build -o /usr/local/bin/signed-go-build .
    ```
 2. Publish a file that was built from a commit, and then fetch it:
    ```
