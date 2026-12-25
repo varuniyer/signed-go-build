@@ -16,7 +16,7 @@ import (
 	"signed-go-build/signedbuild"
 )
 
-const usage = "Run the program as: signed-go-build publish|fetch -region R -bucket B -key K -name N [flags] FILE"
+const usage = "Run the program as: signed-go-build publish|fetch -region R -bucket B -key K -name N [flags] FILE, or as signed-go-build release"
 
 // An outOfDateError asks the caller to run the build's pipeline.
 type outOfDateError struct{ error }
@@ -38,6 +38,9 @@ func whyOutOfDate(statement signedbuild.Statement, head string, versions map[str
 }
 
 func run(arguments []string, httpClient *http.Client) error {
+	if len(arguments) > 0 && arguments[0] == "release" {
+		return runRelease(arguments[1:], httpClient)
+	}
 	if len(arguments) == 0 || (arguments[0] != "publish" && arguments[0] != "fetch") {
 		return errors.New(usage)
 	}

@@ -22,4 +22,5 @@ You need Go 1.27 or newer, AWS credentials, an S3 bucket, an `ECC_NIST_P256` KMS
 
 ## Documentation
 
+- The [GitHub releases](docs/github-releases.md) page explains how a release is numbered and what its notes hold.
 - The [signed builds](docs/signed-builds.md) page explains the statement, what a fetch checks, and what the bucket holds.
