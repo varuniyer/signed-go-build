@@ -3,9 +3,45 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 )
+
+// Each name that the repository's stages file copies a tree from is a stage or a base image,
+// once an argument resolves to its value.
+func TestStagesFileReferences(t *testing.T) {
+	parsed, err := readStagesFile("../stages.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, stage := range parsed.Stages {
+		names = append(names, stage.Name)
+	}
+	for index, stage := range parsed.Stages {
+		if stage.From != nil {
+			from := *stage.From
+			if argument, ok := strings.CutPrefix(from, "$"); ok {
+				from = parsed.Arguments[argument]
+			}
+			if _, ok := parsed.BaseImages[from]; !ok && !slices.Contains(names, from) {
+				t.Errorf("The stage %s starts from %s, which the file lacks as a stage and as a base image.", stage.Name, from)
+			}
+		}
+		for _, step := range stage.Steps {
+			if step.Copy != nil && step.Copy.From != nil && !slices.Contains(names[:index], *step.Copy.From) {
+				t.Errorf("The stage %s copies from %s, which is missing from the earlier stages.", stage.Name, *step.Copy.From)
+			}
+			for _, bound := range step.Binds {
+				if bound.From == nil || !slices.Contains(names[:index], *bound.From) {
+					t.Errorf("The stage %s binds %s, and the bind must name an earlier stage.", stage.Name, bound.Source)
+				}
+			}
+		}
+	}
+}
 
 func TestCopyMergesAndKeepsLinks(t *testing.T) {
 	source, target, outside := t.TempDir(), t.TempDir(), t.TempDir()
