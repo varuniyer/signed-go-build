@@ -21,8 +21,9 @@ import (
 	"os"
 	"path"
 	"strings"
-	"syscall"
 	"time"
+
+	"verity-disk-builder/fileattributes"
 )
 
 // responseLimit bounds a manifest or signature payload, each of which is read into memory.
@@ -51,9 +52,6 @@ type repository struct {
 	url, name string
 	key       *rsa.PublicKey
 }
-
-// Only root can give files the owners and capabilities that an image states.
-var runsAsRoot = os.Geteuid() == 0
 
 func digestOf(sum []byte) string { return "sha256:" + hex.EncodeToString(sum) }
 
@@ -304,7 +302,7 @@ func (r repository) pull(tag, directory string) (environment []string, failure e
 				if err := root.Symlink(header.Linkname, name); err != nil {
 					return nil, err
 				}
-				if err := setOwnerAndMode(root, name, header); err != nil {
+				if err := fileattributes.Set(root, name, header.Uid, header.Gid, header.FileInfo().Mode(), nil); err != nil {
 					return nil, err
 				}
 			case tar.TypeLink:
@@ -320,14 +318,12 @@ func (r repository) pull(tag, directory string) (environment []string, failure e
 				if _, err := io.Copy(made, entries); err != nil {
 					return nil, err
 				}
-				if err := setOwnerAndMode(root, name, header); err != nil {
-					return nil, err
+				var capability []byte
+				if record, ok := header.PAXRecords["SCHILY.xattr.security.capability"]; ok {
+					capability = []byte(record)
 				}
-				// A change of owner clears a file capability, so the capability is set afterwards, on the open file.
-				if capability, ok := header.PAXRecords["SCHILY.xattr.security.capability"]; ok && runsAsRoot {
-					if err := syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", made.Fd()), "security.capability", []byte(capability), 0); err != nil {
-						return nil, err
-					}
+				if err := fileattributes.Set(root, name, header.Uid, header.Gid, header.FileInfo().Mode(), capability); err != nil {
+					return nil, err
 				}
 				if err := made.Close(); err != nil {
 					return nil, err
@@ -344,23 +340,11 @@ func (r repository) pull(tag, directory string) (environment []string, failure e
 		}
 	}
 	for name, header := range directories {
-		if err := setOwnerAndMode(root, name, header); err != nil {
+		if err := fileattributes.Set(root, name, header.Uid, header.Gid, header.FileInfo().Mode(), nil); err != nil {
 			return nil, err
 		}
 	}
 	return configuration.Config.Env, nil
-}
-
-func setOwnerAndMode(root *os.Root, name string, header *tar.Header) error {
-	if runsAsRoot {
-		if err := root.Lchown(name, header.Uid, header.Gid); err != nil {
-			return err
-		}
-	}
-	if header.Typeflag == tar.TypeSymlink {
-		return nil
-	}
-	return root.Chmod(name, header.FileInfo().Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))
 }
 
 // Pull unpacks the image "registry/repository:tag", signed under the PEM public key, into a new directory,
