@@ -208,7 +208,7 @@ var confinedConfiguration = declare(&stage{name: "confined-configuration", steps
 	r.copy("/sources/project-sources/", "project-sources/")
 	r.copy("/sources/commands/", "commands/")
 	r.copy("/sources/caddy-binary/", "caddy-binary/caddy-system-calls.list")
-	r.copy("/sources/", "confined.json")
+	r.copy("/sources/", "confined.json", "settings.json")
 	r.copyFrom(commandsCompile, "/usr/local/bin/", "/usr/local/bin/generate-confined-configuration")
 	r.run("generate-confined-configuration")
 }})
