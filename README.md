@@ -1,6 +1,6 @@
-# image-builder
+# verity-disk-builder
 
-image-builder builds OS images with Go's standard library. Its first program downloads a signed container image and unpacks its arm64 file system into a directory.
+verity-disk-builder builds OS images with Go's standard library. Its first program downloads a signed container image and unpacks its arm64 file system into a directory.
 
 ## Quickstart
 
