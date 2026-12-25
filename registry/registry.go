@@ -1,5 +1,5 @@
-// pull-image downloads a signed container image and unpacks its arm64 file system into a new directory.
-package main
+// Package registry downloads a signed container image and unpacks its arm64 file system.
+package registry
 
 import (
 	"archive/tar"
@@ -194,7 +194,7 @@ func (r repository) pull(tag, directory string) (failure error) {
 	}
 	for _, layer := range image.Layers {
 		if layer.MediaType != "application/vnd.oci.image.layer.v1.tar+gzip" {
-			return fmt.Errorf("The program reads OCI tar+gzip layers alone, and this layer has the type %s.", layer.MediaType)
+			return fmt.Errorf("The package reads OCI tar+gzip layers alone, and this layer has the type %s.", layer.MediaType)
 		}
 		file, err := os.CreateTemp("", "layer")
 		if err != nil {
@@ -319,7 +319,7 @@ func (r repository) pull(tag, directory string) (failure error) {
 					return err
 				}
 			default:
-				log.Printf("The program skipped %s, an entry of type %c.", name, header.Typeflag)
+				log.Printf("The package skipped %s, an entry of type %c.", name, header.Typeflag)
 			}
 		}
 		if err := file.Close(); err != nil {
@@ -346,30 +346,21 @@ func setOwnerAndMode(root *os.Root, name string, header *tar.Header) error {
 	return root.Chmod(name, header.FileInfo().Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))
 }
 
-func main() {
-	log.SetFlags(0)
-	if len(os.Args) != 4 {
-		log.Fatal("Run the program as: pull-image KEY REGISTRY/REPOSITORY:TAG DIRECTORY")
-	}
-	data, err := os.ReadFile(os.Args[1])
-	if err != nil {
-		log.Fatal(err)
-	}
-	block, _ := pem.Decode(data)
+// Pull unpacks the image "registry/repository:tag", signed under the PEM public key, into a new directory.
+func Pull(image string, publicKey []byte, directory string) error {
+	block, _ := pem.Decode(publicKey)
 	if block == nil {
-		log.Fatal("The key file lacks a PEM block.")
+		return errors.New("The public key lacks a PEM block.")
 	}
 	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	key, ok := parsed.(*rsa.PublicKey)
 	if !ok {
-		log.Fatal("The key must be an RSA key.")
+		return errors.New("The key must be an RSA key.")
 	}
-	name, tag, _ := strings.Cut(os.Args[2], ":")
+	name, tag, _ := strings.Cut(image, ":")
 	host, repositoryPath, _ := strings.Cut(name, "/")
-	if err := (repository{&http.Client{Timeout: 15 * time.Minute}, "https://" + host + "/v2/" + repositoryPath, name, key}).pull(tag, os.Args[3]); err != nil {
-		log.Fatal(err)
-	}
+	return (repository{&http.Client{Timeout: 15 * time.Minute}, "https://" + host + "/v2/" + repositoryPath, name, key}).pull(tag, directory)
 }
