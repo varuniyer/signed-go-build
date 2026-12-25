@@ -23,5 +23,5 @@ You need an arm64 Linux machine, root, Go 1.27 or newer, and checkouts of sealed
 
 ## Documentation
 
-- [Stages](docs/stages.md) covers the stages file, the arguments, the work directory, and what the context directory holds.
+- [Stages](docs/stages.md) covers the stages, their arguments, the work directory, and what the context directory holds.
 - [Image verification](docs/image-verification.md) covers what a base image's download checks and what it accepts.

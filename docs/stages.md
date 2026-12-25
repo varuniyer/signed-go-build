@@ -1,6 +1,8 @@
 # Stages
 
-`stages.json` describes each stage of sealed-Go-Linux's Containerfile. `base_images` gives each base image a name, the image as `registry/repository:tag`, and the file of the key that signs it. A stage starts from another stage or a base image that `from` names, or empty without `from`. It performs its steps in order. A step sets variables or the working directory, copies files, or runs a command. A run step can bind a path of another stage read-only, and `"private_network": true` gives the step a network namespace of its own that has only a loopback interface.
+`build-stage/stages.go` defines each stage of sealed-Go-Linux's image. A stage's function starts from another stage, copies files, sets variables, and runs commands in order. A command can see another stage's path read-only, and the last command of `rootfs` has only a loopback interface.
+
+The copies of the `rootfs` stage are the list of everything the VM holds.
 
 `build-stage` takes the stages to build, and arguments as `NAME=value`: `jobs`, `project`, `caddy_tag`, `llvm_version`, `kernel_version`, `refpolicy_version`, and `selinux_version`. A stage's arguments reach its commands in their environment.
 

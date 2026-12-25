@@ -9,4 +9,4 @@
 
 The package reads gzip layers and RSA keys. Another layer type or key type stops it. It skips device and FIFO entries, and of the extended attributes it sets `security.capability` alone. Every path stays inside the directory, and a failure removes the directory.
 
-`signing-keys/redhat-release3.pem` is Red Hat's release key 3, which signs the UBI images.
+`build-stage/redhat-release3.pem` is Red Hat's release key 3, which signs the UBI images.
