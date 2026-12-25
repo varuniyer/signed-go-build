@@ -18,7 +18,7 @@
       "steps": [
         {"copy": {"sources": ["commands/"], "target": "/commands/"}},
         {"working_directory": "/commands"},
-        {"environment": {"PATH": "/go/bin:/usr/sbin:/usr/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}},
+        {"environment": {"PATH": "/go/bin:/usr/local/bin:/usr/sbin:/usr/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}},
         {"run": ["go", "build", "-trimpath", "-o", "/usr/local/bin/", "./build-toolchain"]}
       ]
     },
@@ -45,7 +45,7 @@
       "steps": [
         {"copy": {"sources": ["ca-bundle/"], "target": "/ca-bundle/"}},
         {"working_directory": "/ca-bundle"},
-        {"environment": {"PATH": "/go/bin:/usr/sbin:/usr/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}},
+        {"environment": {"PATH": "/go/bin:/usr/local/bin:/usr/sbin:/usr/bin", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0"}},
         {"run": ["go", "get", "golang.org/x/crypto/x509roots/fallback@latest"]},
         {"run": ["go", "run", ".", "/ca-certificates.crt"]}
       ]
