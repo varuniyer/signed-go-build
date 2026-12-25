@@ -1,16 +1,27 @@
 # verity-disk-builder
 
-verity-disk-builder builds OS images with Go's standard library. Its `registry` package downloads a signed container image and unpacks its arm64 file system into a directory.
+verity-disk-builder builds OS images with Go's standard library. It builds the stages of [sealed-Go-Linux](https://github.com/varuniyer/sealed-Go-Linux)'s image, and runs each stage's commands under [confined](https://github.com/varuniyer/confined).
 
 ## Quickstart
 
-You need Go 1.27 or newer.
+You need an arm64 Linux machine, root, Go 1.27 or newer, and checkouts of sealed-Go-Linux and confined.
 
-1. Run the checks:
+1. Build confined's init and this repository's program:
+   ```
+   (cd ../confined/init && go build -o /usr/local/bin/confined-init .)
+   go build -o /usr/local/bin/build-stage ./build-stage
+   ```
+2. Build a stage, such as `ca-certificates`, into a new work directory:
+   ```
+   touch ../sealed-Go-Linux/go-version
+   systemd-run --wait --pipe -p Delegate=yes -p WorkingDirectory=$PWD build-stage -context ../sealed-Go-Linux -work /var/lib/build ca-certificates
+   ```
+3. Run the checks:
    ```
    go run ./check
    ```
 
 ## Documentation
 
-- [Image verification](docs/image-verification.md) covers what a download checks and what it accepts.
+- [Stages](docs/stages.md) covers the stages file, the arguments, the work directory, and what the context directory holds.
+- [Image verification](docs/image-verification.md) covers what a base image's download checks and what it accepts.
