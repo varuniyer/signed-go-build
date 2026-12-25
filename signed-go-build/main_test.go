@@ -4,12 +4,12 @@ import (
 	"testing"
 	"time"
 
-	"verity-disk-builder/signedpackage"
+	"verity-disk-builder/signedbuild"
 )
 
-func TestEachChangedInputPutsAPackageOutOfDate(t *testing.T) {
+func TestEachChangedInputPutsABuildOutOfDate(t *testing.T) {
 	built := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
-	statement := signedpackage.Statement{Commit: "head", Versions: map[string]string{"go": "go1.27.5"}, Built: built}
+	statement := signedbuild.Statement{Commit: "head", Versions: map[string]string{"go": "go1.27.5"}, Built: built}
 	for _, check := range []struct {
 		head, version string
 		notBefore     time.Time

@@ -1,5 +1,5 @@
-// Package signedpackage publishes files to S3 under a KMS signature that states what each was built from.
-package signedpackage
+// Package signedbuild publishes files to S3 under a KMS signature that states what each was built from.
+package signedbuild
 
 import (
 	"bytes"
@@ -18,7 +18,7 @@ import (
 	"verity-disk-builder/digest"
 )
 
-// A Statement says what a package's file was built from. Its signature covers its JSON bytes.
+// A Statement says what a build's file was built from. Its signature covers its JSON bytes.
 type Statement struct {
 	Name     string            `json:"name"`
 	Commit   string            `json:"commit"`
@@ -27,13 +27,13 @@ type Statement struct {
 	SHA256   string            `json:"sha256"`
 }
 
-// A signedStatement is the form of a package's latest object.
+// A signedStatement is the form of a build's latest object.
 type signedStatement struct {
 	Statement []byte `json:"statement"`
 	Signature []byte `json:"signature"`
 }
 
-// A Store holds packages in a bucket, under the signatures of one ECC_NIST_P256 KMS key.
+// A Store holds builds in a bucket, under the signatures of one ECC_NIST_P256 KMS key.
 type Store struct {
 	Client           aws.Client
 	Bucket, KeyAlias string
@@ -43,7 +43,7 @@ func latestKey(name string) string { return name + "/latest" }
 
 func fileKey(statement Statement) string { return statement.Name + "/" + statement.SHA256 }
 
-// Publish uploads the file and then makes it the package's latest, so that latest names only uploaded files.
+// Publish uploads the file and then makes it the build's latest, so that latest names only uploaded files.
 func (s Store) Publish(statement Statement, path string) error {
 	file, err := os.Open(path)
 	if err != nil {
@@ -81,7 +81,7 @@ func (s Store) Publish(statement Statement, path string) error {
 		digest.Of(latestJSON), false)
 }
 
-// Latest returns the statement of the package's latest file, once its signature verifies under the key.
+// Latest returns the statement of the build's latest file, once its signature verifies under the key.
 func (s Store) Latest(name string) (Statement, error) {
 	var statement Statement
 	body, err := s.Client.GetObject(s.Bucket, latestKey(name))
@@ -107,13 +107,13 @@ func (s Store) Latest(name string) (Statement, error) {
 	}
 	statementSum := sha256.Sum256(latest.Statement)
 	if !ecdsa.VerifyASN1(public, statementSum[:], latest.Signature) {
-		return statement, fmt.Errorf("The signature of the package %s failed verification.", name)
+		return statement, fmt.Errorf("The signature of the build %s failed verification.", name)
 	}
 	if err := json.Unmarshal(latest.Statement, &statement); err != nil {
 		return statement, err
 	}
 	if statement.Name != name {
-		return statement, fmt.Errorf("The package %s holds the statement of %s.", name, statement.Name)
+		return statement, fmt.Errorf("The build %s holds the statement of %s.", name, statement.Name)
 	}
 	return statement, nil
 }
@@ -137,7 +137,7 @@ func (s Store) Download(statement Statement, path string) error {
 		return err
 	}
 	if digest.Hex(sum.Sum(nil)) != statement.SHA256 {
-		return fmt.Errorf("The file of the package %s differs from its signed digest.", statement.Name)
+		return fmt.Errorf("The file of the build %s differs from its signed digest.", statement.Name)
 	}
 	if err := partial.Close(); err != nil {
 		return err

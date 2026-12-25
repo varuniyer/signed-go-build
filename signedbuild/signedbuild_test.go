@@ -1,4 +1,4 @@
-package signedpackage
+package signedbuild
 
 import (
 	"bytes"
@@ -75,7 +75,7 @@ func (f *fakeAWS) RoundTrip(request *http.Request) (*http.Response, error) {
 	return answer(http.StatusOK, held)
 }
 
-func TestPublishedPackagesVerify(t *testing.T) {
+func TestPublishedBuildsVerify(t *testing.T) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +88,7 @@ func TestPublishedPackagesVerify(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := store.Latest("tool"); !errors.Is(err, aws.ErrMissing) {
-		t.Fatalf("The unpublished package answered %v.", err)
+		t.Fatalf("The unpublished build answered %v.", err)
 	}
 	// The second publish finds the file's key taken, which it accepts.
 	for _, commit := range []string{"first", "second"} {
@@ -130,6 +130,6 @@ func TestPublishedPackagesVerify(t *testing.T) {
 	}
 	fake.objects["/other/latest"] = latestJSON
 	if _, err := store.Latest("other"); err == nil {
-		t.Error("Another package's statement was accepted.")
+		t.Error("Another build's statement was accepted.")
 	}
 }
