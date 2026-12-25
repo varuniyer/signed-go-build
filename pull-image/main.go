@@ -1,0 +1,375 @@
+// pull-image downloads a signed container image and unpacks its arm64 file system into a new directory.
+package main
+
+import (
+	"archive/tar"
+	"compress/gzip"
+	"crypto"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"net/http"
+	"os"
+	"path"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// responseLimit bounds a manifest or signature payload, each of which is read into memory.
+const responseLimit = 4 << 20
+
+type descriptor struct {
+	MediaType   string            `json:"mediaType"`
+	Digest      string            `json:"digest"`
+	Size        int64             `json:"size"`
+	Annotations map[string]string `json:"annotations"`
+	Platform    struct {
+		Architecture string `json:"architecture"`
+		OS           string `json:"os"`
+	} `json:"platform"`
+}
+
+type manifest struct {
+	Manifests []descriptor `json:"manifests"`
+	Layers    []descriptor `json:"layers"`
+}
+
+// A repository is one image repository of a registry, whose signed identity is its name and tag.
+type repository struct {
+	client    *http.Client
+	url, name string
+	key       *rsa.PublicKey
+}
+
+// Only root can give files the owners and capabilities that an image states.
+var runsAsRoot = os.Geteuid() == 0
+
+func digestOf(sum []byte) string { return "sha256:" + hex.EncodeToString(sum) }
+
+func (r repository) open(endpoint string) (io.ReadCloser, error) {
+	request, err := http.NewRequest("GET", r.url+endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Accept", "application/vnd.oci.image.index.v1+json,application/vnd.oci.image.manifest.v1+json")
+	response, err := r.client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	if response.StatusCode != http.StatusOK {
+		response.Body.Close()
+		return nil, fmt.Errorf("The request for %s answered %s.", endpoint, response.Status)
+	}
+	return response.Body, nil
+}
+
+func (r repository) read(endpoint string) ([]byte, error) {
+	body, err := r.open(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, responseLimit+1))
+	if err == nil && len(data) > responseLimit {
+		err = fmt.Errorf("The response for %s exceeds %d bytes.", endpoint, responseLimit)
+	}
+	return data, err
+}
+
+// reference is a tag or a digest.
+func (r repository) signedManifest(reference, tag string) (manifest, string, error) {
+	var parsed manifest
+	data, err := r.read("/manifests/" + reference)
+	if err != nil {
+		return parsed, "", err
+	}
+	sum := sha256.Sum256(data)
+	digest := digestOf(sum[:])
+	if strings.HasPrefix(reference, "sha256:") && digest != reference {
+		return parsed, "", fmt.Errorf("The manifest %s has the digest %s.", reference, digest)
+	}
+	// The signature is the one cosign stores under the digest's own tag, over a payload that names both.
+	identity := r.name + ":" + tag
+	signatureData, err := r.read("/manifests/" + strings.Replace(digest, ":", "-", 1) + ".sig")
+	if err != nil {
+		return parsed, "", err
+	}
+	var signatures manifest
+	if err := json.Unmarshal(signatureData, &signatures); err != nil {
+		return parsed, "", err
+	}
+	verified := false
+	for _, layer := range signatures.Layers {
+		signature, err := base64.StdEncoding.DecodeString(layer.Annotations["dev.cosignproject.cosign/signature"])
+		if err != nil || layer.MediaType != "application/vnd.dev.cosign.simplesigning.v1+json" {
+			continue
+		}
+		payload, err := r.read("/blobs/" + layer.Digest)
+		if err != nil {
+			return parsed, "", err
+		}
+		sum := sha256.Sum256(payload)
+		if rsa.VerifyPKCS1v15(r.key, crypto.SHA256, sum[:], signature) != nil {
+			continue
+		}
+		var signed struct {
+			Critical struct {
+				Type     string `json:"type"`
+				Identity struct {
+					Reference string `json:"docker-reference"`
+				} `json:"identity"`
+				Image struct {
+					Digest string `json:"docker-manifest-digest"`
+				} `json:"image"`
+			} `json:"critical"`
+		}
+		if err := json.Unmarshal(payload, &signed); err != nil {
+			return parsed, "", err
+		}
+		critical := signed.Critical
+		if critical.Type == "cosign container image signature" && critical.Image.Digest == digest && critical.Identity.Reference == identity {
+			verified = true
+			break
+		}
+	}
+	if !verified {
+		return parsed, "", fmt.Errorf("The registry lacks a signature under the key that names %s as %s.", digest, identity)
+	}
+	return parsed, digest, json.Unmarshal(data, &parsed)
+}
+
+func (r repository) pull(tag, directory string) (failure error) {
+	index, _, err := r.signedManifest(tag, tag)
+	if err != nil {
+		return err
+	}
+	var chosen *descriptor
+	for _, candidate := range index.Manifests {
+		if candidate.Platform.OS == "linux" && candidate.Platform.Architecture == "arm64" {
+			chosen = &candidate
+		}
+	}
+	if chosen == nil {
+		return errors.New("The index lacks a linux/arm64 manifest.")
+	}
+	image, digest, err := r.signedManifest(chosen.Digest, tag)
+	if err != nil {
+		return err
+	}
+	log.Printf("The image digest %s passed verification.", digest)
+	if err := os.Mkdir(directory, 0o755); err != nil {
+		return err
+	}
+	// A failure removes the directory, so that later steps see the image only when it is complete.
+	defer func() {
+		if failure != nil {
+			failure = errors.Join(failure, os.RemoveAll(directory))
+		}
+	}()
+	// os.Root refuses every path that leaves the directory, through a link too.
+	root, err := os.OpenRoot(directory)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	// A directory takes its owner and mode after the last layer, because a read-only mode would stop later entries.
+	directories := map[string]*tar.Header{}
+	remove := func(name string) error {
+		for target := range directories {
+			if target == name || strings.HasPrefix(target, name+"/") {
+				delete(directories, target)
+			}
+		}
+		return root.RemoveAll(name)
+	}
+	for _, layer := range image.Layers {
+		if layer.MediaType != "application/vnd.oci.image.layer.v1.tar+gzip" {
+			return fmt.Errorf("The program reads OCI tar+gzip layers alone, and this layer has the type %s.", layer.MediaType)
+		}
+		file, err := os.CreateTemp("", "layer")
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if err := os.Remove(file.Name()); err != nil {
+			return err
+		}
+		body, err := r.open("/blobs/" + layer.Digest)
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		size, err := io.Copy(io.MultiWriter(file, hash), io.LimitReader(body, layer.Size+1))
+		body.Close()
+		if err != nil {
+			return err
+		}
+		if size != layer.Size || digestOf(hash.Sum(nil)) != layer.Digest {
+			return fmt.Errorf("The layer %s differs from its size or digest.", layer.Digest)
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		compressed, err := gzip.NewReader(file)
+		if err != nil {
+			return err
+		}
+		entries := tar.NewReader(compressed)
+		// written holds what this layer made and each directory above it, which an opaque whiteout keeps.
+		written := map[string]bool{}
+		for {
+			header, err := entries.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return err
+			}
+			name := path.Clean(strings.TrimPrefix(header.Name, "/"))
+			if name == "." {
+				continue
+			}
+			parent, base := path.Dir(name), path.Base(name)
+			if err := root.MkdirAll(parent, 0o755); err != nil {
+				return err
+			}
+			if base == ".wh..wh..opq" {
+				var lowerEntries []string
+				if err := fs.WalkDir(root.FS(), parent, func(target string, _ fs.DirEntry, err error) error {
+					if err == nil && target != parent && !written[target] {
+						lowerEntries = append(lowerEntries, target)
+					}
+					return err
+				}); err != nil {
+					return err
+				}
+				for _, target := range lowerEntries {
+					if err := remove(target); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if erased, ok := strings.CutPrefix(base, ".wh."); ok {
+				if erased == "" || erased == "." || erased == ".." {
+					return fmt.Errorf("The whiteout %s lacks an entry name.", name)
+				}
+				if err := remove(path.Join(parent, erased)); err != nil {
+					return err
+				}
+				continue
+			}
+			for target := name; target != "." && target != ".." && target != "/"; target = path.Dir(target) {
+				written[target] = true
+			}
+			if info, err := root.Lstat(name); err == nil && !(info.IsDir() && header.Typeflag == tar.TypeDir) {
+				if err := remove(name); err != nil {
+					return err
+				}
+			}
+			switch header.Typeflag {
+			case tar.TypeDir:
+				if err := root.Mkdir(name, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+					return err
+				}
+				directories[name] = header
+			case tar.TypeSymlink:
+				if err := root.Symlink(header.Linkname, name); err != nil {
+					return err
+				}
+				if err := setOwnerAndMode(root, name, header); err != nil {
+					return err
+				}
+			case tar.TypeLink:
+				if err := root.Link(path.Clean(header.Linkname), name); err != nil {
+					return err
+				}
+			case tar.TypeReg:
+				made, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+				if err != nil {
+					return err
+				}
+				defer made.Close()
+				if _, err := io.Copy(made, entries); err != nil {
+					return err
+				}
+				if err := setOwnerAndMode(root, name, header); err != nil {
+					return err
+				}
+				// A change of owner clears a file capability, so the capability is set afterwards, on the open file.
+				if capability, ok := header.PAXRecords["SCHILY.xattr.security.capability"]; ok && runsAsRoot {
+					if err := syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", made.Fd()), "security.capability", []byte(capability), 0); err != nil {
+						return err
+					}
+				}
+				if err := made.Close(); err != nil {
+					return err
+				}
+				if err := root.Chtimes(name, time.Time{}, header.ModTime); err != nil {
+					return err
+				}
+			default:
+				log.Printf("The program skipped %s, an entry of type %c.", name, header.Typeflag)
+			}
+		}
+		if err := file.Close(); err != nil {
+			return err
+		}
+	}
+	for name, header := range directories {
+		if err := setOwnerAndMode(root, name, header); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func setOwnerAndMode(root *os.Root, name string, header *tar.Header) error {
+	if runsAsRoot {
+		if err := root.Lchown(name, header.Uid, header.Gid); err != nil {
+			return err
+		}
+	}
+	if header.Typeflag == tar.TypeSymlink {
+		return nil
+	}
+	return root.Chmod(name, header.FileInfo().Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky))
+}
+
+func main() {
+	log.SetFlags(0)
+	if len(os.Args) != 4 {
+		log.Fatal("Run the program as: pull-image KEY REGISTRY/REPOSITORY:TAG DIRECTORY")
+	}
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		log.Fatal(err)
+	}
+	block, _ := pem.Decode(data)
+	if block == nil {
+		log.Fatal("The key file lacks a PEM block.")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		log.Fatal(err)
+	}
+	key, ok := parsed.(*rsa.PublicKey)
+	if !ok {
+		log.Fatal("The key must be an RSA key.")
+	}
+	name, tag, _ := strings.Cut(os.Args[2], ":")
+	host, repositoryPath, _ := strings.Cut(name, "/")
+	if err := (repository{&http.Client{Timeout: 15 * time.Minute}, "https://" + host + "/v2/" + repositoryPath, name, key}).pull(tag, os.Args[3]); err != nil {
+		log.Fatal(err)
+	}
+}
