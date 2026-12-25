@@ -13,6 +13,9 @@ import (
 // Capability is the extended attribute that holds a file capability.
 const Capability = "security.capability"
 
+// Path returns the name under which an open file takes and gives extended attributes.
+func Path(file *os.File) string { return fmt.Sprintf("/proc/self/fd/%d", file.Fd()) }
+
 // Set gives the entry its attributes. Only root sets owners and capabilities, and a link takes its owner alone.
 func Set(root *os.Root, name string, ownerUser, ownerGroup int, mode fs.FileMode, capability []byte) error {
 	privileged := os.Geteuid() == 0
@@ -36,7 +39,7 @@ func Set(root *os.Root, name string, ownerUser, ownerGroup int, mode fs.FileMode
 		return err
 	}
 	defer file.Close()
-	return syscall.Setxattr(fmt.Sprintf("/proc/self/fd/%d", file.Fd()), Capability, capability, 0)
+	return syscall.Setxattr(Path(file), Capability, capability, 0)
 }
 
 // Create makes a new regular file with the content and the attributes. The file takes the given
