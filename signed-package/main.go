@@ -18,6 +18,9 @@ import (
 
 const usage = "Run the program as: signed-package publish|fetch -region R -bucket B -key K -name N [flags] FILE"
 
+// An outOfDateError asks the caller to run the package's pipeline.
+type outOfDateError struct{ error }
+
 // whyOutOfDate returns why the statement's package has to be built again, or "" for one that is up to date.
 func whyOutOfDate(statement signedpackage.Statement, head string, versions map[string]string, notBefore *time.Time) string {
 	if statement.Commit != head {
@@ -34,9 +37,9 @@ func whyOutOfDate(statement signedpackage.Statement, head string, versions map[s
 	return ""
 }
 
-func run(arguments []string, httpClient *http.Client) (int, error) {
+func run(arguments []string, httpClient *http.Client) error {
 	if len(arguments) == 0 || (arguments[0] != "publish" && arguments[0] != "fetch") {
-		return 1, errors.New(usage)
+		return errors.New(usage)
 	}
 	flags := flag.NewFlagSet(arguments[0], flag.ContinueOnError)
 	region := flags.String("region", "", "Name the AWS region.")
@@ -61,13 +64,13 @@ func run(arguments []string, httpClient *http.Client) (int, error) {
 		return nil
 	})
 	if err := flags.Parse(arguments[1:]); err != nil {
-		return 1, err
+		return err
 	}
 	if *region == "" || *bucket == "" || *key == "" || !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`).MatchString(*name) || flags.NArg() != 1 {
-		return 1, errors.New(usage)
+		return errors.New(usage)
 	}
 	if versions["go"] == "" {
-		return 1, errors.New("The program needs -version go=VERSION.")
+		return errors.New("The program needs -version go=VERSION.")
 	}
 	settings := map[string]string{}
 	if information, ok := debug.ReadBuildInfo(); ok {
@@ -76,19 +79,19 @@ func run(arguments []string, httpClient *http.Client) (int, error) {
 		}
 	}
 	if settings["vcs.revision"] == "" || settings["vcs.modified"] != "false" {
-		return 1, errors.New("The program must be built by go build from a clean checkout, which records its commit.")
+		return errors.New("The program must be built by go build from a clean checkout, which records its commit.")
 	}
 	versions["signed-package"] = settings["vcs.revision"]
 	credentials, err := aws.LoadCredentials(httpClient)
 	if err != nil {
-		return 1, err
+		return err
 	}
 	store := signedpackage.Store{Client: aws.Client{Region: *region, Credentials: credentials, HTTPClient: httpClient}, Bucket: *bucket, KeyAlias: *key}
 	if arguments[0] == "publish" {
 		if *commit == "" {
-			return 1, errors.New("The publish command needs -commit.")
+			return errors.New("The publish command needs -commit.")
 		}
-		return 0, store.Publish(signedpackage.Statement{Name: *name, Commit: *commit, Versions: versions,
+		return store.Publish(signedpackage.Statement{Name: *name, Commit: *commit, Versions: versions,
 			Built: time.Now().UTC().Truncate(time.Second)}, flags.Arg(0))
 	}
 	var head struct {
@@ -96,26 +99,30 @@ func run(arguments []string, httpClient *http.Client) (int, error) {
 	}
 	if err := store.Client.Call("codecommit", "CodeCommit_20150413.GetBranch",
 		map[string]string{"repositoryName": *repository, "branchName": "main"}, &head); err != nil {
-		return 1, err
+		return err
 	}
 	statement, err := store.Latest(*name)
 	if errors.Is(err, aws.ErrMissing) {
-		return 3, fmt.Errorf("The package %s has yet to be published.", *name)
+		return outOfDateError{fmt.Errorf("The package %s has yet to be published.", *name)}
 	}
 	if err != nil {
-		return 1, err
+		return err
 	}
 	if reason := whyOutOfDate(statement, head.Branch.CommitId, versions, notBefore); reason != "" {
-		return 3, fmt.Errorf("The package %s is out of date. %s", *name, reason)
+		return outOfDateError{fmt.Errorf("The package %s is out of date. %s", *name, reason)}
 	}
-	return 0, store.Download(statement, flags.Arg(0))
+	return store.Download(statement, flags.Arg(0))
 }
 
 func main() {
 	log.SetFlags(0)
-	status, err := run(os.Args[1:], http.DefaultClient)
-	if err != nil {
-		log.Print(err)
+	err := run(os.Args[1:], http.DefaultClient)
+	if err == nil {
+		return
 	}
-	os.Exit(status)
+	log.Print(err)
+	if _, ok := errors.AsType[outOfDateError](err); ok {
+		os.Exit(3)
+	}
+	os.Exit(1)
 }
