@@ -74,15 +74,15 @@ func (b builder) build(name string) (string, result, error) {
 		return "", built, err
 	}
 	if index < 0 {
-		keyFile, ok := b.stages.BaseImageKeys[name]
+		base, ok := b.stages.BaseImages[name]
 		if !ok {
-			return "", built, fmt.Errorf("The name %s must be a stage, or a base image that has a key.", name)
+			return "", built, fmt.Errorf("The name %s must be a stage or a base image.", name)
 		}
-		publicKey, err := os.ReadFile(filepath.Join(b.stagesDirectory, keyFile))
+		publicKey, err := os.ReadFile(filepath.Join(b.stagesDirectory, base.Key))
 		if err != nil {
 			return "", built, err
 		}
-		environment, err := registry.Pull(name, publicKey, rootfsDirectory(partial))
+		environment, err := registry.Pull(base.Image, publicKey, rootfsDirectory(partial))
 		if err != nil {
 			return "", built, err
 		}

@@ -7,9 +7,16 @@ import (
 )
 
 type stagesFile struct {
-	BaseImageKeys map[string]string `json:"base_image_keys"`
-	Arguments     map[string]string `json:"arguments"`
-	Stages        []stage           `json:"stages"`
+	BaseImages map[string]baseImage `json:"base_images"`
+	Arguments  map[string]string    `json:"arguments"`
+	Stages     []stage              `json:"stages"`
+}
+
+// A baseImage names a container image and the PEM public key that signs it. The key's path is relative
+// to the stages file's directory.
+type baseImage struct {
+	Image string `json:"image"`
+	Key   string `json:"key"`
 }
 
 // A stage without From starts empty.
