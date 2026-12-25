@@ -1,0 +1,121 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"regexp"
+	"runtime/debug"
+	"strings"
+	"time"
+
+	"verity-disk-builder/aws"
+	"verity-disk-builder/signedpackage"
+)
+
+const usage = "Run the program as: signed-package publish|fetch -region R -bucket B -key K -name N [flags] FILE"
+
+// whyOutOfDate returns why the statement's package has to be built again, or "" for one that is up to date.
+func whyOutOfDate(statement signedpackage.Statement, head string, versions map[string]string, notBefore *time.Time) string {
+	if statement.Commit != head {
+		return fmt.Sprintf("It was built from the commit %s, and the head is %s.", statement.Commit, head)
+	}
+	for name, version := range versions {
+		if statement.Versions[name] != version {
+			return fmt.Sprintf("It was built with the %s version %q, and the current one is %q.", name, statement.Versions[name], version)
+		}
+	}
+	if notBefore != nil && statement.Built.Before(*notBefore) {
+		return fmt.Sprintf("It was built at %s, before %s.", statement.Built.Format(time.RFC3339), notBefore.Format(time.RFC3339))
+	}
+	return ""
+}
+
+func run(arguments []string, httpClient *http.Client) (int, error) {
+	if len(arguments) == 0 || (arguments[0] != "publish" && arguments[0] != "fetch") {
+		return 1, errors.New(usage)
+	}
+	flags := flag.NewFlagSet(arguments[0], flag.ContinueOnError)
+	region := flags.String("region", "", "Name the AWS region.")
+	bucket := flags.String("bucket", "", "Name the bucket of the packages.")
+	key := flags.String("key", "", "Name the KMS key alias of the package's repository.")
+	name := flags.String("name", "", "Name the package.")
+	commit := flags.String("commit", "", "Name the commit that publish's file was built from.")
+	repository := flags.String("repository", "", "Name the CodeCommit repository whose main branch fetch compares.")
+	var notBefore *time.Time
+	flags.Func("not-before", "Give the earliest build time that fetch accepts, in RFC 3339.", func(text string) error {
+		built, err := time.Parse(time.RFC3339, text)
+		notBefore = &built
+		return err
+	})
+	versions := map[string]string{}
+	flags.Func("version", "Give a tool's version as NAME=VERSION. Each command needs the go version.", func(assignment string) error {
+		tool, version, ok := strings.Cut(assignment, "=")
+		if !ok {
+			return errors.New("A version takes the form NAME=VERSION.")
+		}
+		versions[tool] = version
+		return nil
+	})
+	if err := flags.Parse(arguments[1:]); err != nil {
+		return 1, err
+	}
+	if *region == "" || *bucket == "" || *key == "" || !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`).MatchString(*name) || flags.NArg() != 1 {
+		return 1, errors.New(usage)
+	}
+	if versions["go"] == "" {
+		return 1, errors.New("The program needs -version go=VERSION.")
+	}
+	settings := map[string]string{}
+	if information, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range information.Settings {
+			settings[setting.Key] = setting.Value
+		}
+	}
+	if settings["vcs.revision"] == "" || settings["vcs.modified"] != "false" {
+		return 1, errors.New("The program must be built by go build from a clean checkout, which records its commit.")
+	}
+	versions["signed-package"] = settings["vcs.revision"]
+	credentials, err := aws.LoadCredentials(httpClient)
+	if err != nil {
+		return 1, err
+	}
+	store := signedpackage.Store{Client: aws.Client{Region: *region, Credentials: credentials, HTTPClient: httpClient}, Bucket: *bucket, KeyAlias: *key}
+	if arguments[0] == "publish" {
+		if *commit == "" {
+			return 1, errors.New("The publish command needs -commit.")
+		}
+		return 0, store.Publish(signedpackage.Statement{Name: *name, Commit: *commit, Versions: versions,
+			Built: time.Now().UTC().Truncate(time.Second)}, flags.Arg(0))
+	}
+	var head struct {
+		Branch struct{ CommitId string }
+	}
+	if err := store.Client.Call("codecommit", "CodeCommit_20150413.GetBranch",
+		map[string]string{"repositoryName": *repository, "branchName": "main"}, &head); err != nil {
+		return 1, err
+	}
+	statement, err := store.Latest(*name)
+	if errors.Is(err, aws.ErrMissing) {
+		return 3, fmt.Errorf("The package %s has yet to be published.", *name)
+	}
+	if err != nil {
+		return 1, err
+	}
+	if reason := whyOutOfDate(statement, head.Branch.CommitId, versions, notBefore); reason != "" {
+		return 3, fmt.Errorf("The package %s is out of date. %s", *name, reason)
+	}
+	return 0, store.Download(statement, flags.Arg(0))
+}
+
+func main() {
+	log.SetFlags(0)
+	status, err := run(os.Args[1:], http.DefaultClient)
+	if err != nil {
+		log.Print(err)
+	}
+	os.Exit(status)
+}

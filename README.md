@@ -24,4 +24,5 @@ You need an arm64 Linux machine, root, Go 1.27 or newer, and checkouts of sealed
 ## Documentation
 
 - [Stages](docs/stages.md) covers the stages, their arguments, the work directory, and what the context directory holds.
+- [Signed packages](docs/signed-packages.md) covers how a CI build publishes a file and how a later build fetches it.
 - [Image verification](docs/image-verification.md) covers what a base image's download checks and what it accepts.
