@@ -1,20 +1,19 @@
 # signed-go-build
 
-signed-go-build builds OS images with Go's standard library. It builds the stages of [sealed-Go-Linux](https://github.com/varuniyer/sealed-Go-Linux)'s image, and runs each stage's commands under [confined](https://github.com/varuniyer/confined).
+signed-go-build publishes a file that a CI job made to S3 under a KMS signature, and fetches it only while it is up to date. It uses Go's standard library alone.
 
 ## Quickstart
 
-You need an arm64 Linux machine, root, Go 1.27 or newer, and checkouts of sealed-Go-Linux and confined.
+You need Go 1.27 or newer, AWS credentials, an S3 bucket, an `ECC_NIST_P256` KMS signing key, and a CodeCommit repository with a `main` branch.
 
-1. Build confined's init and this repository's program:
+1. Build the program from a clean checkout:
    ```
-   (cd ../confined/init && go build -o /usr/local/bin/confined-init .)
-   go build -o /usr/local/bin/build-stage ./build-stage
+   go build -o /usr/local/bin/signed-go-build ./signed-go-build
    ```
-2. Build a stage, such as `ca-certificates`, into a new work directory:
+2. Publish a file that was built from a commit, and then fetch it:
    ```
-   touch ../sealed-Go-Linux/go-version
-   systemd-run --wait --pipe -p Delegate=yes -p WorkingDirectory=$PWD build-stage -context ../sealed-Go-Linux -work /var/lib/build ca-certificates
+   signed-go-build publish -region R -bucket B -key alias/KEY -name NAME -commit C -version go=V FILE
+   signed-go-build fetch -region R -bucket B -key alias/KEY -name NAME -repository REPO -version go=V FILE
    ```
 3. Run the checks:
    ```
@@ -23,6 +22,4 @@ You need an arm64 Linux machine, root, Go 1.27 or newer, and checkouts of sealed
 
 ## Documentation
 
-- [Stages](docs/stages.md) covers the stages, their arguments, the work directory, and what the context directory holds.
-- [Signed builds](docs/signed-builds.md) covers how a CI job publishes a file and how a later run fetches it.
-- [Image verification](docs/image-verification.md) covers what a base image's download checks and what it accepts.
+- The [signed builds](docs/signed-builds.md) page explains the statement, what a fetch checks, and what the bucket holds.
