@@ -1,0 +1,548 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: The CI of one CodeCommit repository, which publishes its signed builds and GitHub releases.
+
+Parameters:
+  Repository:
+    Type: String
+    Description: The CodeCommit repository that this CI builds, whose name the build takes.
+  GitHubRepository:
+    Type: String
+    Description: The GitHub repository of the releases, as OWNER/REPO.
+  SignedGoBuildRepository:
+    Type: String
+    Default: signed-go-build
+  ConfinedRepository:
+    Type: String
+    Default: confined
+    Description: The CodeCommit repository whose clone each check takes as its argument.
+  GitHubTokenParameter:
+    Type: String
+    Default: /signed-go-build/github-token
+    AllowedPattern: /.+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The default VPC, in which the launch templates start the instances.
+  ImageId:
+    Type: AWS::EC2::Image::Id
+    Description: A Fedora Cloud arm64 AMI.
+  BuildInstanceType:
+    Type: String
+    Default: m9g.large
+  TestInstanceType:
+    Type: String
+    Default: m9g.2xlarge
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-results
+            Status: Enabled
+            Prefix: test-results/
+            ExpirationInDays: 30
+  # The test instance runs the repository's code, so only the build role writes a build.
+  BucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Bucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action:
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub ${Bucket.Arn}/${Repository}/*
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt BuildRole.Arn
+
+  SigningKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: !Sub Signs the builds of ${Repository}
+      KeySpec: ECC_NIST_P256
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub arn:aws:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: '*'
+          - Effect: Deny
+            Principal: '*'
+            Action: kms:Sign
+            Resource: '*'
+            Condition:
+              ArnNotEquals:
+                aws:PrincipalArn: !GetAtt BuildRole.Arn
+  SigningKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub alias/signed-go-build-${Repository}
+      TargetKeyId: !Ref SigningKey
+
+  BuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+  BuildInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref BuildRole
+  BuildPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: build
+      Roles:
+        - !Ref BuildRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: codecommit:GitPull
+            Resource:
+              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${Repository}
+              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${SignedGoBuildRepository}
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${Bucket.Arn}/*
+          # Without this grant, S3 answers a read of a missing object as a denied one.
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Bucket.Arn
+          - Effect: Allow
+            Action:
+              - kms:Sign
+              - kms:GetPublicKey
+            Resource: !GetAtt SigningKey.Arn
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource:
+              - !Sub ${Bucket.Arn}/${Repository}/*
+              - !Sub ${Bucket.Arn}/logs/build.log
+          - Effect: Allow
+            Action: ssm:GetParameters
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GitHubTokenParameter}
+
+  TestRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+  TestInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref TestRole
+  TestPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: test
+      Roles:
+        - !Ref TestRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: codecommit:GitPull
+            Resource:
+              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${Repository}
+              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${SignedGoBuildRepository}
+              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${ConfinedRepository}
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${Bucket.Arn}/*
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt Bucket.Arn
+          - Effect: Allow
+            Action:
+              - kms:GetPublicKey
+            Resource: !GetAtt SigningKey.Arn
+          - Effect: Allow
+            Action: s3:PutObject
+            Resource:
+              - !Sub ${Bucket.Arn}/test-results/*
+              - !Sub ${Bucket.Arn}/logs/test.log
+
+  # The group admits outbound web traffic alone, which reaches every service that the instances call.
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Outbound web traffic from the CI instances
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+  # A hop limit of 1 confines the role's credentials to the instance itself, apart from a check's containers.
+  BuildLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref BuildInstanceType
+        SecurityGroupIds:
+          - !GetAtt SecurityGroup.GroupId
+        IamInstanceProfile:
+          Arn: !GetAtt BuildInstanceProfile.Arn
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 30
+              VolumeType: gp3
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Ref AWS::StackName
+        UserData:
+          Fn::Base64: !Sub |
+            #cloud-config
+            # cloud-init writes the unit and reboots, and systemd runs each of its commands as an argument list, stopping
+            # at the first failure.
+            write_files:
+              - path: /etc/systemd/system/multi-user.target.d/ci.conf
+                content: |
+                  [Unit]
+                  Wants=ci.service
+              - path: /etc/systemd/system/ci.service
+                content: |
+                  [Unit]
+                  Wants=network-online.target
+                  After=network-online.target
+                  [Service]
+                  Type=oneshot
+                  # Fedora's Go takes modules and toolchains from their sources without the checksum database unless told.
+                  Environment=HOME=/root GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+                  StandardOutput=append:/var/log/ci.log
+                  StandardError=append:/var/log/ci.log
+                  # The instance terminates when it powers off, at the latest after three hours.
+                  ExecStart=shutdown -h +180
+                  ExecStart=dnf install -y -q git-core awscli2 golang
+                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
+                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
+                  ExecStart=go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
+                  ExecStart=/usr/local/bin/signed-go-build ci build -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -github ${GitHubRepository} -token-parameter ${GitHubTokenParameter}
+                  ExecStopPost=-echo "The run ended with $SERVICE_RESULT."
+                  ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/build.log
+                  ExecStopPost=shutdown -h now
+            power_state:
+              mode: reboot
+  # The user data repeats the steps of BuildLaunchTemplate, whose comments explain them, because each launch
+  # template's user data stands alone.
+  TestLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        ImageId: !Ref ImageId
+        InstanceType: !Ref TestInstanceType
+        SecurityGroupIds:
+          - !GetAtt SecurityGroup.GroupId
+        IamInstanceProfile:
+          Arn: !GetAtt TestInstanceProfile.Arn
+        InstanceInitiatedShutdownBehavior: terminate
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 30
+              VolumeType: gp3
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Ref AWS::StackName
+        UserData:
+          Fn::Base64: !Sub |
+            #cloud-config
+            write_files:
+              - path: /etc/systemd/system/multi-user.target.d/ci.conf
+                content: |
+                  [Unit]
+                  Wants=ci.service
+              - path: /etc/systemd/system/ci.service
+                content: |
+                  [Unit]
+                  Wants=network-online.target
+                  After=network-online.target
+                  [Service]
+                  Type=oneshot
+                  Environment=HOME=/root GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+                  StandardOutput=append:/var/log/ci.log
+                  StandardError=append:/var/log/ci.log
+                  ExecStart=shutdown -h +180
+                  ExecStart=dnf install -y -q git-core awscli2 golang podman
+                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
+                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
+                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${ConfinedRepository} /root/check-arguments/confined
+                  ExecStart=go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
+                  ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -confined /root/check-arguments/confined
+                  ExecStopPost=-echo "The run ended with $SERVICE_RESULT."
+                  ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/test.log
+                  ExecStopPost=shutdown -h now
+            power_state:
+              mode: reboot
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: states.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: run-instances
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: ec2:RunInstances
+                Resource: '*'
+                Condition:
+                  ArnEquals:
+                    ec2:LaunchTemplate:
+                      - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${BuildLaunchTemplate}
+                      - !Sub arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/${TestLaunchTemplate}
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction: RunInstances
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource:
+                  - !GetAtt BuildRole.Arn
+                  - !GetAtt TestRole.Arn
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: '*'
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/Name: !Ref AWS::StackName
+  # A run terminates its instances if they still run after 3 hours and 10 minutes, because user data may omit its own
+  # timer.
+  StateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    DependsOn:
+      - BuildPolicy
+      - TestPolicy
+    Properties:
+      RoleArn: !GetAtt StateMachineRole.Arn
+      Definition:
+        StartAt: StartTimer
+        States:
+          StartTimer:
+            Type: Pass
+            Result:
+              waits: 0
+            ResultPath: $.timer
+            Next: RunTestInstance
+          RunTestInstance:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ec2:runInstances
+            Parameters:
+              LaunchTemplate:
+                LaunchTemplateId: !Ref TestLaunchTemplate
+                Version: !GetAtt TestLaunchTemplate.LatestVersionNumber
+              MinCount: 1
+              MaxCount: 1
+              TagSpecifications:
+                - ResourceType: instance
+                  Tags:
+                    - Key: BuildRun
+                      Value.$: $$.Execution.Name
+            ResultPath: $.testInstance
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.launchFailure
+                Next: WaitForInstances
+            Next: RunBuildInstance
+          RunBuildInstance:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ec2:runInstances
+            Parameters:
+              LaunchTemplate:
+                LaunchTemplateId: !Ref BuildLaunchTemplate
+                Version: !GetAtt BuildLaunchTemplate.LatestVersionNumber
+              MinCount: 1
+              MaxCount: 1
+              TagSpecifications:
+                - ResourceType: instance
+                  Tags:
+                    - Key: BuildRun
+                      Value.$: $$.Execution.Name
+            ResultPath: $.buildInstance
+            Catch:
+              - ErrorEquals: [States.ALL]
+                ResultPath: $.launchFailure
+                Next: WaitForInstances
+            Next: WaitForInstances
+          WaitForInstances:
+            Type: Wait
+            Seconds: 300
+            Next: FindInstances
+          FindInstances:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ec2:describeInstances
+            Parameters:
+              Filters:
+                - Name: tag:BuildRun
+                  Values.$: States.Array($$.Execution.Name)
+                - Name: instance-state-name
+                  Values: [pending, running, stopping, stopped]
+            ResultSelector:
+              ids.$: $.Reservations[*].Instances[*].InstanceId
+            ResultPath: $.found
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 10
+                BackoffRate: 2
+                MaxDelaySeconds: 300
+                MaxAttempts: 100
+            Next: CheckInstances
+          CheckInstances:
+            Type: Choice
+            Choices:
+              - Variable: $.found.ids[0]
+                IsPresent: false
+                Next: CheckLaunches
+              - Variable: $.launchFailure
+                IsPresent: true
+                Next: TerminateInstances
+              - Variable: $.timer.waits
+                NumericGreaterThanEquals: 37
+                Next: TerminateInstances
+            Default: CountWait
+          CountWait:
+            Type: Pass
+            Parameters:
+              waits.$: States.MathAdd($.timer.waits, 1)
+            ResultPath: $.timer
+            Next: WaitForInstances
+          TerminateInstances:
+            Type: Task
+            Resource: arn:aws:states:::aws-sdk:ec2:terminateInstances
+            Parameters:
+              InstanceIds.$: $.found.ids
+            ResultPath: $.terminated
+            Retry:
+              - ErrorEquals: [States.ALL]
+                IntervalSeconds: 10
+                BackoffRate: 2
+                MaxDelaySeconds: 300
+                MaxAttempts: 100
+            Next: CheckLaunches
+          CheckLaunches:
+            Type: Choice
+            Choices:
+              - Variable: $.launchFailure
+                IsPresent: true
+                Next: LaunchFailed
+            Default: InstancesEnded
+          LaunchFailed:
+            Type: Fail
+            Error: LaunchFailed
+          InstancesEnded:
+            Type: Succeed
+
+  RuleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: start-run
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: states:StartExecution
+                Resource: !Ref StateMachine
+  PushRule:
+    Type: AWS::Events::Rule
+    Properties:
+      EventPattern:
+        source:
+          - aws.codecommit
+        detail-type:
+          - CodeCommit Repository State Change
+        resources:
+          - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${Repository}
+        detail:
+          event:
+            - referenceCreated
+            - referenceUpdated
+          referenceType:
+            - branch
+          referenceName:
+            - main
+      Targets:
+        - Id: run
+          Arn: !Ref StateMachine
+          RoleArn: !GetAtt RuleRole.Arn
+  # A new Go release leaves a build out of date without a push.
+  DailyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: cron(0 22 * * ? *)
+      Targets:
+        - Id: run
+          Arn: !Ref StateMachine
+          RoleArn: !GetAtt RuleRole.Arn
+
+Outputs:
+  Bucket:
+    Value: !Ref Bucket

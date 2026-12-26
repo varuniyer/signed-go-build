@@ -16,7 +16,7 @@ import (
 	"signed-go-build/signedbuild"
 )
 
-const usage = "Run the program as: signed-go-build publish|fetch -region R -bucket B -key K -name N [flags] FILE, or as signed-go-build release"
+const usage = "Run the program as: signed-go-build publish|fetch -region R -bucket B -key K -name N [flags] FILE, or as signed-go-build release or ci"
 
 // An outOfDateError asks the caller to run the build's pipeline.
 type outOfDateError struct{ error }
@@ -37,8 +37,8 @@ func whyOutOfDate(statement signedbuild.Statement, head string, versions map[str
 	return ""
 }
 
-// programCommit returns the commit that the running program was built from, which its statements record.
-func programCommit() (string, error) {
+// readProgramCommit returns the commit that the running program was built from, which its statements record.
+func readProgramCommit() (string, error) {
 	settings := map[string]string{}
 	if information, ok := debug.ReadBuildInfo(); ok {
 		for _, setting := range information.Settings {
@@ -54,6 +54,9 @@ func programCommit() (string, error) {
 func run(arguments []string, httpClient *http.Client) error {
 	if len(arguments) > 0 && arguments[0] == "release" {
 		return runRelease(arguments[1:], httpClient)
+	}
+	if len(arguments) > 0 && arguments[0] == "ci" {
+		return runCI(arguments[1:], httpClient)
 	}
 	if len(arguments) == 0 || (arguments[0] != "publish" && arguments[0] != "fetch") {
 		return errors.New(usage)
@@ -90,7 +93,7 @@ func run(arguments []string, httpClient *http.Client) error {
 		return errors.New("The program needs -version go=VERSION.")
 	}
 	var err error
-	if versions["signed-go-build"], err = programCommit(); err != nil {
+	if versions["signed-go-build"], err = readProgramCommit(); err != nil {
 		return err
 	}
 	credentials, err := aws.LoadCredentials(httpClient)
