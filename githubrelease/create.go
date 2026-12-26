@@ -40,8 +40,8 @@ func lineValues(text, keyword string) map[string][]string {
 	return found
 }
 
-// A Release is what CreateRelease releases. Dependencies holds the "dependency <name> <version>" and
-// "builder <name> <version>" lines.
+// A Release is what CreateRelease releases. Dependencies holds the "dependency <name> <version>",
+// "builder <name> <version>", and "website <name> <version>" lines.
 type Release struct {
 	Repository   string
 	Clones       []string
@@ -179,7 +179,7 @@ func (c Client) CreateRelease(r Release) error {
 				}
 			}
 		}
-		for _, section := range []struct{ keyword, heading string }{{"dependency", "## Dependencies"}, {"builder", "## Image builder"}} {
+		for _, section := range []struct{ keyword, heading string }{{"dependency", "## Dependencies"}, {"builder", "## Image builder"}, {"website", "## Website tools"}} {
 			previousVersions, currentVersions := lineValues(string(previousContents), section.keyword), lineValues(contents, section.keyword)
 			allVersions := maps.Clone(previousVersions)
 			maps.Copy(allVersions, currentVersions)
