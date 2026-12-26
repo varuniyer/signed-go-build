@@ -250,18 +250,18 @@ Resources:
                   After=network-online.target
                   [Service]
                   Type=oneshot
-                  # Fedora's Go takes modules and toolchains from their sources without the checksum database unless told.
-                  Environment=HOME=/root GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+                  Environment=HOME=/root PATH=/usr/local/go-bootstrap/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
                   StandardOutput=append:/var/log/ci.log
                   StandardError=append:/var/log/ci.log
                   # The instance terminates when it powers off, at the latest after three hours.
                   ExecStart=shutdown -h +180
-                  ExecStart=dnf install -y -q git-core awscli2 golang
+                  ExecStart=dnf install -y -q git-core
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
+                  ExecStart=/bin/bash /root/signed-go-build/ci/install-go
                   ExecStart=go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
                   ExecStart=/usr/local/bin/signed-go-build ci build -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -github ${GitHubRepository} -token-parameter ${GitHubTokenParameter}
-                  ExecStopPost=-echo "The run ended with $SERVICE_RESULT."
+                  ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
                   ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/build.log
                   ExecStopPost=shutdown -h now
             power_state:
@@ -308,17 +308,18 @@ Resources:
                   After=network-online.target
                   [Service]
                   Type=oneshot
-                  Environment=HOME=/root GOTOOLCHAIN=auto GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+                  Environment=HOME=/root PATH=/usr/local/go-bootstrap/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
                   StandardOutput=append:/var/log/ci.log
                   StandardError=append:/var/log/ci.log
                   ExecStart=shutdown -h +180
-                  ExecStart=dnf install -y -q git-core awscli2 golang podman
+                  ExecStart=dnf install -y -q git-core
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${ConfinedRepository} /root/check-arguments/confined
+                  ExecStart=/bin/bash /root/signed-go-build/ci/install-go
                   ExecStart=go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
                   ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -confined /root/check-arguments/confined
-                  ExecStopPost=-echo "The run ended with $SERVICE_RESULT."
+                  ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
                   ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/test.log
                   ExecStopPost=shutdown -h now
             power_state:

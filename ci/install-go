@@ -1,0 +1,21 @@
+#!/bin/bash
+# This script unpacks go.dev's newest Go for arm64 into /usr/local/go-bootstrap/go, only under Google's signature.
+# It is a shell script, because it runs before the instance has Go. signed-go-build ci compiles with this Go.
+set -euo pipefail
+directory=$(mktemp -d)
+version=$(curl -sSf 'https://go.dev/VERSION?m=text')
+version=${version%%$'\n'*}
+for suffix in tar.gz tar.gz.asc; do
+    curl -sSfL -o "$directory/go.$suffix" "https://dl.google.com/go/$version.linux-arm64.$suffix"
+done
+gpg --homedir "$directory" --batch --quiet --import "${0%/*}/google-linux-signing-key.pub"
+# gpg reports GOODSIG only for a signature whose key and signature are unexpired and unrevoked, and a failed run
+# reports none.
+[[ $(gpg --homedir "$directory" --batch --status-fd 1 --verify "$directory/go.tar.gz.asc" "$directory/go.tar.gz") == \
+    *'[GNUPG:] GOODSIG '* ]]
+mkdir /usr/local/go-bootstrap
+tar -C /usr/local/go-bootstrap -xzf "$directory/go.tar.gz"
+# The signature covers the archive's bytes alone, so the archive must state the release that was asked for.
+[[ $(head -n 1 /usr/local/go-bootstrap/go/VERSION) == "$version" ]]
+# systemd runs a program in its own domain, which cannot read /root, unless the program is labeled bin_t.
+chcon -R -t bin_t /usr/local/go-bootstrap/go/bin /usr/local/go-bootstrap/go/pkg/tool

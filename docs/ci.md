@@ -8,7 +8,7 @@ The build instance compiles the program at the repository's root and the program
 
 Each result is an empty object at `test-results/RUN/GO-COMMIT-passed` or `-failed`, which names the state machine's run. The launch templates give the jobs their flags, and `signed-go-build ci` with a missing flag prints them.
 
-Go comes from the newest release on go.dev, which the `go` command authenticates against Go's checksum database.
+Each instance installs `git` with `dnf`. [`ci/install-go`](../ci/install-go) then unpacks go.dev's newest release under Google's signature, and the Fedora image holds the AWS CLI and `gpg`.
 
 ## Deploy a repository's CI
 
