@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 400">
+<path d="M280 61.4A160 160 0 1 1 158.6 45.5" fill="none" stroke="#00add8" stroke-width="26" stroke-linecap="round"/>
+<path d="M209 32L148 7L169 84Z" fill="#00add8" stroke="#00add8" stroke-width="10" stroke-linejoin="round"/>
+<path d="M128 98H232L280 146V298H128Z" fill="#ffffff" stroke="#0b1f3a" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M232 98V146H280Z" fill="#bfeaf4" stroke="#0b1f3a" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M156 160H204M156 190H250M156 220H218" fill="none" stroke="#00add8" stroke-width="12" stroke-linecap="round"/>
+<path d="M238 280L228 322L245 312L256 326L264 284Z" fill="#007d9c" stroke="#0b1f3a" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M262 284L270 326L281 312L298 322L286 278Z" fill="#007d9c" stroke="#0b1f3a" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<polygon points="312.0,256.0 302.9,265.3 307.0,277.7 294.8,282.2 293.2,295.1 280.2,293.8 273.1,304.7 262.0,298.0 250.9,304.7 243.8,293.8 230.8,295.1 229.2,282.2 217.0,277.7 221.1,265.3 212.0,256.0 221.1,246.7 217.0,234.3 229.2,229.8 230.8,216.9 243.8,218.2 250.9,207.3 262.0,214.0 273.1,207.3 280.2,218.2 293.2,216.9 294.8,229.8 307.0,234.3 302.9,246.7" fill="#f2b705" stroke="#0b1f3a" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="M240 257L256 273L286 241" fill="none" stroke="#0b1f3a" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

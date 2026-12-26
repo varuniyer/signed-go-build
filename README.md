@@ -1,5 +1,7 @@
 # signed-go-build
 
+<p><img src="docs/logo.svg" alt="The logo shows a file with a signature seal inside an update arrow." height="200"></p>
+
 signed-go-build publishes a file that a CI job made to S3 under a KMS signature, and fetches it only while it is up to date. It uses Go's standard library alone.
 
 ## Quickstart
