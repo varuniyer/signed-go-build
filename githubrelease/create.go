@@ -1,6 +1,8 @@
 package githubrelease
 
 import (
+	"bytes"
+	"debug/buildinfo"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -38,7 +40,8 @@ func lineValues(text, keyword string) map[string][]string {
 	return found
 }
 
-// A Release is what CreateRelease releases. Dependencies holds the "dependency <name> <version>" lines.
+// A Release is what CreateRelease releases. Dependencies holds the "dependency <name> <version>" and
+// "builder <name> <version>" lines.
 type Release struct {
 	Repository   string
 	Clones       []string
@@ -61,6 +64,14 @@ func (c Client) CreateRelease(r Release) error {
 	}
 	tag := "v" + strconv.Itoa(number+1)
 	contents := r.Dependencies
+	for _, asset := range r.Assets {
+		// A Go binary's version may end with GOEXPERIMENT names, so keep only its first field.
+		if info, err := buildinfo.Read(bytes.NewReader(asset.Content)); err == nil {
+			if line := "dependency Go " + strings.Fields(info.GoVersion)[0] + "\n"; !strings.Contains(contents, line) {
+				contents += line
+			}
+		}
+	}
 	var names, heads []string
 	for _, clone := range r.Clones {
 		absolute, err := filepath.Abs(clone)
@@ -78,14 +89,25 @@ func (c Client) CreateRelease(r Release) error {
 		contents += "clone " + names[len(names)-1] + " " + head + "\n"
 	}
 	releaseNotesLinkIfKnown := func(dependency, version string) string {
+		major, _, _ := strings.Cut(version, ".")
 		links := map[string]string{
 			"Go":        "[release notes](https://go.dev/doc/devel/release#" + version + ")",
 			"Caddy":     "[release notes](https://github.com/caddyserver/caddy/releases/tag/" + version + ")",
 			"Tailscale": "[release notes](https://tailscale.com/changelog)",
-			"Linux":     "[changelog](https://cdn.kernel.org/pub/linux/kernel/v" + strings.SplitN(version, ".", 2)[0] + ".x/ChangeLog-" + version + ")",
+			"Linux":     "[changelog](https://cdn.kernel.org/pub/linux/kernel/v" + major + ".x/ChangeLog-" + version + ")",
 			"LLVM":      "[release notes](https://github.com/llvm/llvm-project/releases/tag/llvmorg-" + version + ")",
 			"refpolicy": "[release notes](https://github.com/SELinuxProject/refpolicy/releases)",
 			"SELinux":   "[release notes](https://github.com/SELinuxProject/selinux/releases/tag/v" + version + ")",
+			"Hugo":      "[release notes](https://github.com/gohugoio/hugo/releases/tag/" + version + ")",
+			"gcc":       "[changes](https://gcc.gnu.org/gcc-" + major + "/changes.html)",
+			"glibc":     "[release notes](https://sourceware.org/glibc/wiki/Release/" + version + ")",
+			"openssl":   "[release notes](https://github.com/openssl/openssl/releases/tag/openssl-" + version + ")",
+			"python":    "[changelog](https://docs.python.org/release/" + version + "/whatsnew/changelog.html)",
+			"curl":      "[changelog](https://curl.se/ch/" + version + ".html)",
+			"openssh":   "[release notes](https://www.openssh.org/releasenotes.html)",
+			"xz":        "[release notes](https://github.com/tukaani-project/xz/releases/tag/v" + version + ")",
+			"zlib":      "[release notes](https://github.com/madler/zlib/releases/tag/v" + version + ")",
+			"zstd":      "[release notes](https://github.com/facebook/zstd/releases/tag/v" + version + ")",
 		}
 		if link, ok := links[dependency]; ok {
 			return " (" + link + ")"
@@ -157,29 +179,34 @@ func (c Client) CreateRelease(r Release) error {
 				}
 			}
 		}
-		previousDependencies, current := lineValues(string(previousContents), "dependency"), lineValues(contents, "dependency")
-		allDependencies := maps.Clone(previousDependencies)
-		maps.Copy(allDependencies, current)
-		var changes []string
-		for _, name := range slices.Sorted(maps.Keys(allDependencies)) {
-			for _, version := range previousDependencies[name] {
-				if len(current[name]) == 0 {
-					changes = append(changes, "- "+name+" "+version+" was removed.")
+		for _, section := range []struct{ keyword, heading string }{{"dependency", "## Dependencies"}, {"builder", "## Image builder"}} {
+			previousVersions, currentVersions := lineValues(string(previousContents), section.keyword), lineValues(contents, section.keyword)
+			allVersions := maps.Clone(previousVersions)
+			maps.Copy(allVersions, currentVersions)
+			var changes []string
+			for _, name := range slices.Sorted(maps.Keys(allVersions)) {
+				before, after := previousVersions[name], currentVersions[name]
+				if len(before) == 1 && len(after) == 1 {
+					if before[0] != after[0] {
+						changes = append(changes, "- "+name+" changed from "+before[0]+" to "+after[0]+releaseNotesLinkIfKnown(name, after[0])+".")
+					}
+					continue
 				}
-				for _, currentVersion := range current[name] {
-					if version != currentVersion {
-						changes = append(changes, "- "+name+" changed from "+version+" to "+currentVersion+releaseNotesLinkIfKnown(name, currentVersion)+".")
+				// A package can be installed at several versions at once.
+				for _, version := range before {
+					if !slices.Contains(after, version) {
+						changes = append(changes, "- "+name+" "+version+" was removed.")
+					}
+				}
+				for _, version := range after {
+					if !slices.Contains(before, version) {
+						changes = append(changes, "- "+name+" "+version+" was added"+releaseNotesLinkIfKnown(name, version)+".")
 					}
 				}
 			}
-			if len(previousDependencies[name]) == 0 {
-				for _, version := range current[name] {
-					changes = append(changes, "- "+name+" "+version+" was added"+releaseNotesLinkIfKnown(name, version)+".")
-				}
+			if len(changes) > 0 {
+				notes = append(append(notes, section.heading), changes...)
 			}
-		}
-		if len(changes) > 0 {
-			notes = append(append(notes, "## Dependencies"), changes...)
 		}
 	}
 	text := strings.Join(notes, "\n") + "\n"

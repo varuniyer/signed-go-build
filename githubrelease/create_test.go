@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -65,13 +66,23 @@ func TestCreateReleaseLinksProjectReleasesAndListsTheRest(t *testing.T) {
 	commit("project", "unreleased")
 	fake := fakeGitHub{map[string]string{
 		"GET " + apiBase + "o/main/releases/latest":          `{"tag_name":"v4","assets":[{"name":"contents.txt","url":"` + apiBase + `o/main/releases/assets/7"}]}`,
-		"GET " + apiBase + "o/main/releases/assets/7":        "dependency Go go1.27.4\nclone main " + oldMain + "\nclone project " + oldProject + "\n",
+		"GET " + apiBase + "o/main/releases/assets/7":        "dependency Go go1.27.4\nbuilder gcc 16.1.0\nbuilder UBI-kernel 1\nbuilder UBI-kernel 2\nclone main " + oldMain + "\nclone project " + oldProject + "\n",
 		"GET " + apiBase + "o/project/releases?per_page=100": `[{"tag_name":"v2","target_commitish":"` + released + `","html_url":"https://page/v2"}]`,
 		"POST " + apiBase + "o/main/releases":                `{"url":"` + apiBase + `o/main/releases/8","upload_url":"https://uploads/assets{?name,label}"}`,
 		"POST https://uploads/assets?name=contents.txt":      `{}`,
+		"POST https://uploads/assets?name=tool":              `{}`,
 		"PATCH " + apiBase + "o/main/releases/8":             `{}`,
 	}, map[string]string{}}
-	err := Client{"secret", &http.Client{Transport: fake}}.CreateRelease(Release{Repository: "o/main", Clones: []string{filepath.Join(root, "main"), filepath.Join(root, "project")}, Dependencies: "dependency Go go1.27.5\n"})
+	// The test's own binary is a Go binary to attach.
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Client{"secret", &http.Client{Transport: fake}}.CreateRelease(Release{Repository: "o/main", Clones: []string{filepath.Join(root, "main"), filepath.Join(root, "project")}, Dependencies: "builder gcc 16.2.0\nbuilder UBI-kernel 2\nbuilder UBI-kernel 1\n", Assets: []Asset{{Name: "tool", Content: tool}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +95,8 @@ func TestCreateReleaseLinksProjectReleasesAndListsTheRest(t *testing.T) {
 	}
 	lines := strings.Split(strings.TrimSpace(created.Body), "\n")
 	wanted := []string{"## main", "", "| Commit | First line |", "|---|---|", "| ", "## project", "- This includes release [v2](https://page/v2).", "", "| Commit | First line |", "|---|---|", "| ",
-		"## Dependencies", "- Go changed from go1.27.4 to go1.27.5 ([release notes](https://go.dev/doc/devel/release#go1.27.5))."}
+		"## Dependencies", "- Go changed from go1.27.4 to " + runtime.Version() + " (",
+		"## Image builder", "- gcc changed from 16.1.0 to 16.2.0 ([changes](https://gcc.gnu.org/gcc-16/changes.html))."}
 	if created.Tag != "v5" || len(lines) != len(wanted) {
 		t.Fatalf("The release %s has the notes %q.", created.Tag, lines)
 	}
