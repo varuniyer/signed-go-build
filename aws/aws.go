@@ -37,16 +37,9 @@ type Client struct {
 	HTTPClient  *http.Client
 }
 
-// LoadCredentials takes the credentials in the environment, and otherwise those of the instance's role.
-func LoadCredentials(httpClient *http.Client) (Credentials, error) {
-	if id, ok := os.LookupEnv("AWS_ACCESS_KEY_ID"); ok {
-		credentials := Credentials{AccessKeyID: id, SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY")}
-		if sessionToken, ok := os.LookupEnv("AWS_SESSION_TOKEN"); ok {
-			credentials.SessionToken = &sessionToken
-		}
-		return credentials, nil
-	}
-	metadata := func(method, path, header, value string) (string, error) {
+// OpenMetadata opens a session with the instance metadata service, and returns a function that reads a path under it.
+func OpenMetadata(httpClient *http.Client) (func(path string) (string, error), error) {
+	send := func(method, path, header, value string) (string, error) {
 		request, err := http.NewRequest(method, "http://169.254.169.254/latest/"+path, nil)
 		if err != nil {
 			return "", err
@@ -63,16 +56,32 @@ func LoadCredentials(httpClient *http.Client) (Credentials, error) {
 		}
 		return string(body), err
 	}
-	metadataToken, err := metadata("PUT", "api/token", "X-aws-ec2-metadata-token-ttl-seconds", "60")
+	token, err := send("PUT", "api/token", "X-aws-ec2-metadata-token-ttl-seconds", "60")
+	if err != nil {
+		return nil, err
+	}
+	return func(path string) (string, error) { return send("GET", path, "X-aws-ec2-metadata-token", token) }, nil
+}
+
+// LoadCredentials takes the credentials in the environment, and otherwise those of the instance's role.
+func LoadCredentials(httpClient *http.Client) (Credentials, error) {
+	if id, ok := os.LookupEnv("AWS_ACCESS_KEY_ID"); ok {
+		credentials := Credentials{AccessKeyID: id, SecretAccessKey: os.Getenv("AWS_SECRET_ACCESS_KEY")}
+		if sessionToken, ok := os.LookupEnv("AWS_SESSION_TOKEN"); ok {
+			credentials.SessionToken = &sessionToken
+		}
+		return credentials, nil
+	}
+	metadata, err := OpenMetadata(httpClient)
 	if err != nil {
 		return Credentials{}, err
 	}
-	const rolesPath, tokenHeader = "meta-data/iam/security-credentials/", "X-aws-ec2-metadata-token"
-	role, err := metadata("GET", rolesPath, tokenHeader, metadataToken)
+	const rolesPath = "meta-data/iam/security-credentials/"
+	role, err := metadata(rolesPath)
 	if err != nil {
 		return Credentials{}, err
 	}
-	credentialsDocument, err := metadata("GET", rolesPath+strings.TrimSpace(role), tokenHeader, metadataToken)
+	credentialsDocument, err := metadata(rolesPath + strings.TrimSpace(role))
 	if err != nil {
 		return Credentials{}, err
 	}

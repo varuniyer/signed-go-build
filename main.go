@@ -37,6 +37,20 @@ func whyOutOfDate(statement signedbuild.Statement, head string, versions map[str
 	return ""
 }
 
+// programCommit returns the commit that the running program was built from, which its statements record.
+func programCommit() (string, error) {
+	settings := map[string]string{}
+	if information, ok := debug.ReadBuildInfo(); ok {
+		for _, setting := range information.Settings {
+			settings[setting.Key] = setting.Value
+		}
+	}
+	if settings["vcs.revision"] == "" || settings["vcs.modified"] != "false" {
+		return "", errors.New("The program must be built by go build from a clean checkout, which records its commit.")
+	}
+	return settings["vcs.revision"], nil
+}
+
 func run(arguments []string, httpClient *http.Client) error {
 	if len(arguments) > 0 && arguments[0] == "release" {
 		return runRelease(arguments[1:], httpClient)
@@ -75,16 +89,10 @@ func run(arguments []string, httpClient *http.Client) error {
 	if versions["go"] == "" {
 		return errors.New("The program needs -version go=VERSION.")
 	}
-	settings := map[string]string{}
-	if information, ok := debug.ReadBuildInfo(); ok {
-		for _, setting := range information.Settings {
-			settings[setting.Key] = setting.Value
-		}
+	var err error
+	if versions["signed-go-build"], err = programCommit(); err != nil {
+		return err
 	}
-	if settings["vcs.revision"] == "" || settings["vcs.modified"] != "false" {
-		return errors.New("The program must be built by go build from a clean checkout, which records its commit.")
-	}
-	versions["signed-go-build"] = settings["vcs.revision"]
 	credentials, err := aws.LoadCredentials(httpClient)
 	if err != nil {
 		return err
