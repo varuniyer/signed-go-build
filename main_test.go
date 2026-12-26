@@ -20,7 +20,7 @@ func TestEachChangedInputPutsABuildOutOfDate(t *testing.T) {
 		{"head", "go1.27.6", built, false},
 		{"head", "go1.27.5", built.Add(time.Second), false},
 	} {
-		reason := whyOutOfDate(statement, check.head, map[string]string{"go": check.version}, &check.notBefore)
+		reason := whyOutOfDate(statement, &check.head, map[string]string{"go": check.version}, &check.notBefore)
 		if (reason == "") != check.upToDate {
 			t.Errorf("The check %+v gave the reason %q.", check, reason)
 		}

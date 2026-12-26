@@ -22,9 +22,9 @@ const usage = "Run the program as: signed-go-build publish|fetch -region R -buck
 type outOfDateError struct{ error }
 
 // whyOutOfDate returns why the statement's build has to be built again, or "" for one that is up to date.
-func whyOutOfDate(statement signedbuild.Statement, head string, versions map[string]string, notBefore *time.Time) string {
-	if statement.Commit != head {
-		return fmt.Sprintf("It was built from the commit %s, and the head is %s.", statement.Commit, head)
+func whyOutOfDate(statement signedbuild.Statement, head *string, versions map[string]string, notBefore *time.Time) string {
+	if head != nil && statement.Commit != *head {
+		return fmt.Sprintf("It was built from the commit %s, and the head is %s.", statement.Commit, *head)
 	}
 	for name, version := range versions {
 		if statement.Versions[name] != version {
@@ -67,7 +67,11 @@ func run(arguments []string, httpClient *http.Client) error {
 	key := flags.String("key", "", "Name the KMS key alias of the build's repository.")
 	name := flags.String("name", "", "Name the build.")
 	commit := flags.String("commit", "", "Name the commit that publish's file was built from.")
-	repository := flags.String("repository", "", "Name the CodeCommit repository whose main branch fetch compares.")
+	var repository *string
+	flags.Func("repository", "Name the CodeCommit repository whose main branch fetch compares.", func(repositoryName string) error {
+		repository = &repositoryName
+		return nil
+	})
 	var notBefore *time.Time
 	flags.Func("not-before", "Give the earliest build time that fetch accepts, in RFC 3339.", func(text string) error {
 		built, err := time.Parse(time.RFC3339, text)
@@ -108,12 +112,16 @@ func run(arguments []string, httpClient *http.Client) error {
 		return store.Publish(signedbuild.Statement{Name: *name, Commit: *commit, Versions: versions,
 			Built: time.Now().UTC().Truncate(time.Second)}, flags.Arg(0))
 	}
-	var head struct {
-		Branch struct{ CommitId string }
-	}
-	if err := store.Client.Call("codecommit", "CodeCommit_20150413.GetBranch",
-		map[string]string{"repositoryName": *repository, "branchName": "main"}, &head); err != nil {
-		return err
+	var head *string
+	if repository != nil {
+		var branch struct {
+			Branch struct{ CommitId string }
+		}
+		if err := store.Client.Call("codecommit", "CodeCommit_20150413.GetBranch",
+			map[string]string{"repositoryName": *repository, "branchName": "main"}, &branch); err != nil {
+			return err
+		}
+		head = &branch.Branch.CommitId
 	}
 	statement, err := store.Latest(*name)
 	if errors.Is(err, aws.ErrMissing) {
@@ -122,7 +130,7 @@ func run(arguments []string, httpClient *http.Client) error {
 	if err != nil {
 		return err
 	}
-	if reason := whyOutOfDate(statement, head.Branch.CommitId, versions, notBefore); reason != "" {
+	if reason := whyOutOfDate(statement, head, versions, notBefore); reason != "" {
 		return outOfDateError{fmt.Errorf("The build %s is out of date. %s", *name, reason)}
 	}
 	return store.Download(statement, flags.Arg(0))

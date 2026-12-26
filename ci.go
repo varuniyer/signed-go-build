@@ -160,7 +160,7 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	if err != nil && !errors.Is(err, aws.ErrMissing) {
 		return err
 	}
-	if err == nil && whyOutOfDate(latest, commit, versions, nil) == "" {
+	if err == nil && whyOutOfDate(latest, &commit, versions, nil) == "" {
 		log.Printf("The signed build of %s is up to date, so this instance has nothing to do.", repository)
 		return nil
 	}
