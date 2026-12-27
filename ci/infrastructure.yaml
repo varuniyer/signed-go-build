@@ -11,10 +11,6 @@ Parameters:
   SignedGoBuildRepository:
     Type: String
     Default: signed-go-build
-  ConfinedRepository:
-    Type: String
-    Default: confined
-    Description: The CodeCommit repository whose clone each check takes as its argument.
   GitHubTokenParameter:
     Type: String
     Default: /signed-go-build/github-token
@@ -175,7 +171,6 @@ Resources:
             Resource:
               - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${Repository}
               - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${SignedGoBuildRepository}
-              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${ConfinedRepository}
           - Effect: Allow
             Action: s3:GetObject
             Resource: !Sub ${Bucket.Arn}/*
@@ -315,10 +310,9 @@ Resources:
                   ExecStart=dnf install -y -q git-core
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
                   ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
-                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${ConfinedRepository} /root/check-arguments/confined
                   ExecStart=/bin/bash /root/signed-go-build/ci/install-go
                   ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
-                  ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -confined /root/check-arguments/confined
+                  ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository}
                   ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
                   ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/test.log
                   ExecStopPost=shutdown -h now

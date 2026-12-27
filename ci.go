@@ -110,7 +110,7 @@ func waitForResult(client aws.Client, bucket, prefix string, pause func()) error
 // runCI runs one job of a repository's CI on its own instance, from a clone of the repository's main branch, whose
 // directory has the repository's name. The test job records a result, which the build job waits for.
 func runCI(arguments []string, httpClient *http.Client) error {
-	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR, with -github and -token-parameter for build, and -confined for test"
+	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR, with -github and -token-parameter for build"
 	if len(arguments) == 0 || (arguments[0] != "build" && arguments[0] != "test") {
 		return errors.New(usage)
 	}
@@ -120,13 +120,12 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	bucket := flags.String("bucket", "", "Name the bucket of the builds.")
 	key := flags.String("key", "", "Name the KMS key alias of the repository.")
 	clone := flags.String("clone", "", "Name the clone of the repository.")
-	confined := flags.String("confined", "", "Name the clone of confined, which a check may read.")
 	github := flags.String("github", "", "Name the GitHub repository as OWNER/REPO.")
 	tokenParameter := flags.String("token-parameter", "", "Name the Parameter Store parameter of the GitHub token.")
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return err
 	}
-	if *region == "" || *bucket == "" || *key == "" || *clone == "" || (job == "test" && *confined == "") ||
+	if *region == "" || *bucket == "" || *key == "" || *clone == "" ||
 		(job == "build" && (*github == "" || *tokenParameter == "")) {
 		return errors.New(usage)
 	}
@@ -192,7 +191,7 @@ func runCI(arguments []string, httpClient *http.Client) error {
 		program := filepath.Join(work, "check")
 		failure := command(*clone, nil, "go", "build", "-o", program, "./check").Run()
 		if failure == nil {
-			failure = command(*clone, nil, program, *confined).Run()
+			failure = command(*clone, nil, program).Run()
 		}
 		return errors.Join(failure, store.Client.PutObject(*bucket, resultPrefix+map[bool]string{true: "passed", false: "failed"}[failure == nil], bytes.NewReader(nil), 0, digest.Of(nil), false))
 	}
