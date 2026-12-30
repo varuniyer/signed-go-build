@@ -3,20 +3,17 @@ package aws
 
 import (
 	"bytes"
-	"crypto/hmac"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
 	"signed-go-build/digest"
+	"signed-go-build/sigv4"
 )
 
 // ErrMissing reports an object that the bucket lacks, and ErrExists a create of one that it holds.
@@ -96,33 +93,6 @@ func LoadCredentials(httpClient *http.Client) (Credentials, error) {
 	return Credentials{held.AccessKeyID, held.SecretAccessKey, held.SessionToken}, nil
 }
 
-// algorithm names Signature Version 4's HMAC.
-const algorithm = "AWS4-HMAC-SHA256"
-
-// authorization returns the Signature Version 4 header of a request without a query, whose headers have
-// lowercase names and include host, x-amz-date, and any other header to sign.
-// https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html
-func (c Client) authorization(service, method, path, bodySHA256 string, headers map[string]string) string {
-	names := slices.Sorted(maps.Keys(headers))
-	canonical := method + "\n" + path + "\n\n"
-	for _, name := range names {
-		canonical += name + ":" + headers[name] + "\n"
-	}
-	signed := strings.Join(names, ";")
-	canonical += "\n" + signed + "\n" + bodySHA256
-	date := headers["x-amz-date"]
-	scope := []string{strings.Split(date, "T")[0], c.Region, service, "aws4_request"}
-	scopePath := strings.Join(scope, "/")
-	key := []byte("AWS4" + c.Credentials.SecretAccessKey)
-	for _, part := range append(scope, algorithm+"\n"+date+"\n"+scopePath+"\n"+digest.Of([]byte(canonical))) {
-		mac := hmac.New(sha256.New, key)
-		mac.Write([]byte(part))
-		key = mac.Sum(nil)
-	}
-	return algorithm + " Credential=" + c.Credentials.AccessKeyID + "/" + scopePath + ", SignedHeaders=" + signed +
-		", Signature=" + digest.Hex(key)
-}
-
 func (c Client) send(service, method, host, path string, headers map[string]string, bodySHA256 string, body io.Reader, size int64) (*http.Response, error) {
 	request, err := http.NewRequest(method, "https://"+host+path, body)
 	if err != nil {
@@ -138,7 +108,7 @@ func (c Client) send(service, method, host, path string, headers map[string]stri
 		request.Header.Set(name, value)
 	}
 	headers["host"] = host
-	request.Header.Set("Authorization", c.authorization(service, method, path, bodySHA256, headers))
+	request.Header.Set("Authorization", sigv4.Authorization(c.Credentials.AccessKeyID, c.Credentials.SecretAccessKey, c.Region, service, method, path, bodySHA256, headers))
 	return c.HTTPClient.Do(request)
 }
 
