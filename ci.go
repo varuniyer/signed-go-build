@@ -8,7 +8,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"os/exec"
@@ -63,6 +65,102 @@ func archiveSource(clone string) ([]byte, error) {
 	return archiving.Output()
 }
 
+// Every member of the archive must be a directory or a file under the module's name.
+func unpackSource(archive io.Reader, directory, module string) error {
+	decompressor, err := gzip.NewReader(archive)
+	if err != nil {
+		return err
+	}
+	for reader := tar.NewReader(decompressor); ; {
+		header, err := reader.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		path := filepath.Join(directory, header.Name)
+		switch {
+		case header.Typeflag == tar.TypeXGlobalHeader:
+			// git archive writes a global header with the commit's ID before the files.
+		case !filepath.IsLocal(header.Name) || !strings.HasPrefix(header.Name, module+"/"):
+			err = fmt.Errorf("The source archive of %s holds %q, which lies outside %s/.", module, header.Name, module)
+		case header.Typeflag == tar.TypeDir:
+			err = os.MkdirAll(path, 0o755)
+		case header.Typeflag == tar.TypeReg:
+			if err = os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				break
+			}
+			var file *os.File
+			if file, err = os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, header.FileInfo().Mode().Perm()); err == nil {
+				_, err = io.Copy(file, reader)
+				err = errors.Join(err, file.Close())
+			}
+		default:
+			err = fmt.Errorf("The source archive of %s holds %q, which is neither a file nor a directory.", module, header.Name)
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func moduleStore(client aws.Client, module string) (signedbuild.Store, error) {
+	bucket, key := "/signed-go-build/"+module+"/bucket", "/signed-go-build/"+module+"/key"
+	var held struct {
+		Parameters []struct{ Name, Value string }
+	}
+	if err := client.Call("ssm", "AmazonSSM.GetParameters", map[string]any{"Names": []string{bucket, key}}, &held); err != nil {
+		return signedbuild.Store{}, err
+	}
+	values := map[string]string{}
+	for _, parameter := range held.Parameters {
+		values[parameter.Name] = parameter.Value
+	}
+	if values[bucket] == "" || values[key] == "" {
+		return signedbuild.Store{}, fmt.Errorf("Parameter Store lacks %s or %s.", bucket, key)
+	}
+	return signedbuild.Store{Client: client, Bucket: values[bucket], KeyAlias: values[key]}, nil
+}
+
+// fetchModule returns the commit of the module's source, which it unpacks into the directory once the module's signed
+// build is that of the head of its main branch.
+func fetchModule(client aws.Client, module string, toolVersions map[string]string, work, directory string, pause func()) (string, error) {
+	store, err := moduleStore(client, module)
+	if err != nil {
+		return "", err
+	}
+	for {
+		// A push to the module during the wait moves its head, which a read before the wait would miss.
+		head, err := mainHead(store.Client, module)
+		if err != nil {
+			return "", err
+		}
+		reason := "It has yet to be published."
+		statement, err := store.Latest(module)
+		if err == nil {
+			reason = whyOutOfDate(statement, &head, toolVersions, nil)
+		} else if !errors.Is(err, aws.ErrMissing) {
+			return "", err
+		}
+		if reason != "" {
+			log.Printf("The signed build of the module %s is out of date, so this instance waits for it. %s", module, reason)
+			pause()
+			continue
+		}
+		downloaded := filepath.Join(work, module+"-source.tar.gz")
+		if err := store.Download(statement, downloaded); err != nil {
+			return "", err
+		}
+		archive, err := os.Open(downloaded)
+		if err != nil {
+			return "", err
+		}
+		defer archive.Close()
+		return statement.Commit, unpackSource(archive, directory, module)
+	}
+}
+
 // archivePrograms returns a gzip-compressed tar of the directory's files, each executable and owned by root.
 func archivePrograms(directory string) ([]byte, error) {
 	var archive bytes.Buffer
@@ -115,10 +213,11 @@ func waitForResult(client aws.Client, bucket, prefix string, pause func()) error
 	}
 }
 
-// runCI runs one job of a repository's CI on its own instance, from a clone of the repository's main branch, whose
-// directory has the repository's name. The test job records a result, which the build job waits for.
+// runCI runs one job of a repository's CI on its own instance, from a clone of main whose directory has the
+// repository's name. The test job records a result, which the build job waits for. Both jobs take each -module, a
+// library module, from its signed build.
 func runCI(arguments []string, httpClient *http.Client) error {
-	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR, with -github and -token-parameter for build"
+	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR [-module M]..., with -github and -token-parameter for build"
 	if len(arguments) == 0 || (arguments[0] != "build" && arguments[0] != "test") {
 		return errors.New(usage)
 	}
@@ -130,6 +229,11 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	clone := flags.String("clone", "", "Name the clone of the repository.")
 	github := flags.String("github", "", "Name the GitHub repository as OWNER/REPO.")
 	tokenParameter := flags.String("token-parameter", "", "Name the Parameter Store parameter of the GitHub token.")
+	var modules []string
+	flags.Func("module", "Name a library module that the clone's go.mod replaces with ../MODULE, which is also its CodeCommit repository.", func(module string) error {
+		modules = append(modules, module)
+		return nil
+	})
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return err
 	}
@@ -157,12 +261,20 @@ func runCI(arguments []string, httpClient *http.Client) error {
 		return errors.Join(fmt.Errorf("go.dev answered %s without a Go release.", response.Status), lines.Err())
 	}
 	goVersion := lines.Text()
-	versions := map[string]string{"go": goVersion, "signed-go-build": programCommit}
+	toolVersions := map[string]string{"go": goVersion, "signed-go-build": programCommit}
+	versions := maps.Clone(toolVersions)
 	credentials, err := aws.LoadCredentials(httpClient)
 	if err != nil {
 		return err
 	}
 	store := signedbuild.Store{Client: aws.Client{Region: *region, Credentials: credentials, HTTPClient: httpClient}, Bucket: *bucket, KeyAlias: *key}
+	// An up-to-date build holds each module's head as it stands now. fetchModule waits for a build, and reads the head
+	// again after each pause.
+	for _, module := range modules {
+		if versions[module], err = mainHead(store.Client, module); err != nil {
+			return err
+		}
+	}
 	latest, err := store.Latest(repository)
 	if err != nil && !errors.Is(err, aws.ErrMissing) {
 		return err
@@ -188,12 +300,21 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	if err != nil {
 		return err
 	}
-	resultPrefix := "test-results/" + buildRun + "/" + goVersion + "-" + commit + "-"
 	work, err := os.MkdirTemp("", "ci")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work)
+	pause := func() { time.Sleep(30 * time.Second) }
+	resultPrefix := "test-results/" + buildRun + "/" + goVersion + "-" + commit + "-"
+	dependencies := "dependency Go " + versions["go"] + "\ndependency signed-go-build " + versions["signed-go-build"] + "\n"
+	for _, module := range modules {
+		if versions[module], err = fetchModule(store.Client, module, toolVersions, work, filepath.Dir(*clone), pause); err != nil {
+			return err
+		}
+		resultPrefix += versions[module] + "-"
+		dependencies += "dependency " + module + " " + versions[module] + "\n"
+	}
 	if job == "test" {
 		// A canceled go run would leave the check running, so the check is built and then run.
 		program := filepath.Join(work, "check")
@@ -230,7 +351,7 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	if err := os.WriteFile(archiveFile, archive, 0o644); err != nil {
 		return err
 	}
-	if err := waitForResult(store.Client, *bucket, resultPrefix, func() { time.Sleep(30 * time.Second) }); err != nil {
+	if err := waitForResult(store.Client, *bucket, resultPrefix, pause); err != nil {
 		return err
 	}
 	if err := store.Publish(signedbuild.Statement{Name: repository, Commit: commit, Versions: versions,
@@ -248,7 +369,7 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	return githubrelease.Client{Token: held.Parameters[0].Value, HTTPClient: httpClient}.CreateRelease(githubrelease.Release{
 		Repository:   *github,
 		Clones:       []string{*clone},
-		Dependencies: "dependency Go " + versions["go"] + "\ndependency signed-go-build " + versions["signed-go-build"] + "\n",
+		Dependencies: dependencies,
 		Assets: []githubrelease.Asset{{Name: archiveName, Content: archive},
 			{Name: "SHA256SUMS", Content: []byte(digest.Of(archive) + "  " + archiveName + "\n")}},
 	})

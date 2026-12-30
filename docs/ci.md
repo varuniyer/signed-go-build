@@ -1,6 +1,6 @@
 # CI for a repository
 
-`ci/infrastructure.yaml` is a CloudFormation stack for one CodeCommit repository. A push to its `main` branch, a push to the `main` branch of the repository of a Go module that it imports from `../MODULE`, or the daily schedule starts a build instance and a test instance, which run `signed-go-build ci`.
+`ci/infrastructure.yaml` is a CloudFormation stack for one CodeCommit repository. A push to its `main` branch, a push to the `main` branch of the repository of one of its library modules, or the daily schedule starts a build instance and a test instance, which run `signed-go-build ci`.
 
 Each instance stops early while the signed build is up to date, which means it holds the head commit, the newest Go, and the current `signed-go-build`. Otherwise the test instance builds the repository's `./check`, runs the program, and records a result in the stack's bucket. The test role's one KMS permission is `kms:GetPublicKey`, on the stack's key and on each module's.
 
@@ -8,7 +8,13 @@ The build instance compiles the program at the repository's root and the program
 
 For a repository that holds library packages alone, the build instance publishes `REPOSITORY-source.tar.gz` instead, which holds the files of the head commit under the repository's name.
 
-Each result is an empty object at `test-results/RUN/GO-COMMIT-passed` or `-failed`, which names the state machine's run. The launch templates give the jobs their flags, and `signed-go-build ci` with a missing flag prints them.
+A repository whose go.mod replaces such a library module with `../MODULE` names the module's CodeCommit repository in its stack's `ModuleRepositories`, a list. Each stack records its bucket and its key's alias in Parameter Store, as `/signed-go-build/REPOSITORY/bucket` and `/signed-go-build/REPOSITORY/key`, where both instances read them for each module.
+
+Both instances then wait until the module's signed build is that of the head of the module's `main` under the newest Go and the current `signed-go-build`. They verify it under the key of the module's stack and unpack it beside the clone, where each member must be a file or a directory under the module's name.
+
+Each module's commit is a version of the repository's build. The roles read objects under a module's name in every bucket of the account, and the signature under the module's key is what admits a build.
+
+Each result is an empty object at `test-results/RUN/GO-COMMIT-passed` or `-failed`, which names the state machine's run. Each `-module` adds its commit after COMMIT, so the build instance waits for a result of the same commits. The launch templates give the jobs their flags, and `signed-go-build ci` with a missing flag prints them.
 
 Each instance installs `git` with `dnf`. [`ci/install-go`](../ci/install-go) then unpacks go.dev's newest release under Google's signature, and the Fedora image holds the AWS CLI and `gpg`.
 

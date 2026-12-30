@@ -37,6 +37,15 @@ func whyOutOfDate(statement signedbuild.Statement, head *string, versions map[st
 	return ""
 }
 
+// mainHead returns the commit at the head of the main branch of the CodeCommit repository.
+func mainHead(client aws.Client, repository string) (string, error) {
+	var branch struct {
+		Branch struct{ CommitId string }
+	}
+	err := client.Call("codecommit", "CodeCommit_20150413.GetBranch", map[string]string{"repositoryName": repository, "branchName": "main"}, &branch)
+	return branch.Branch.CommitId, err
+}
+
 // readProgramCommit returns the commit that the running program was built from, which its statements record.
 func readProgramCommit() (string, error) {
 	settings := map[string]string{}
@@ -114,14 +123,11 @@ func run(arguments []string, httpClient *http.Client) error {
 	}
 	var head *string
 	if repository != nil {
-		var branch struct {
-			Branch struct{ CommitId string }
-		}
-		if err := store.Client.Call("codecommit", "CodeCommit_20150413.GetBranch",
-			map[string]string{"repositoryName": *repository, "branchName": "main"}, &branch); err != nil {
+		headCommit, err := mainHead(store.Client, *repository)
+		if err != nil {
 			return err
 		}
-		head = &branch.Branch.CommitId
+		head = &headCommit
 	}
 	statement, err := store.Latest(*name)
 	if errors.Is(err, aws.ErrMissing) {

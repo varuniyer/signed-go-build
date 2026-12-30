@@ -4,15 +4,21 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"signed-go-build/aws"
+	"signed-go-build/aws/awsfake"
+	"signed-go-build/signedbuild"
 )
 
 func TestCompileAndArchiveTakeTheRootAndInitPrograms(t *testing.T) {
@@ -75,5 +81,179 @@ func TestWaitForResultReturnsTheRecordedResult(t *testing.T) {
 		if (err == nil) != passes || !recorded {
 			t.Errorf("The result %s gave %v.", result, err)
 		}
+	}
+}
+
+func TestModuleStoreTakesTheBucketAndTheKeyThatTheModulesStackRecords(t *testing.T) {
+	account := &awsfake.Account{Parameters: map[string]string{"/signed-go-build/library/bucket": "library-bucket", "/signed-go-build/library/key": "alias/library",
+		"/signed-go-build/half/bucket": "half-bucket"}}
+	client := aws.Client{Region: "us-east-2", HTTPClient: &http.Client{Transport: account}}
+	storeOfModule, err := moduleStore(client, "library")
+	if err != nil || storeOfModule.Bucket != "library-bucket" || storeOfModule.KeyAlias != "alias/library" {
+		t.Errorf("The module's store is %q under %q with the error %v.", storeOfModule.Bucket, storeOfModule.KeyAlias, err)
+	}
+	for _, module := range []string{"half", "absent"} {
+		if _, err := moduleStore(client, module); err == nil {
+			t.Errorf("The module %s gave a store without both parameters.", module)
+		}
+	}
+}
+
+// libraryFiles holds the content and the mode of each file of the library that the tests commit.
+var libraryFiles = map[string]struct {
+	content string
+	mode    os.FileMode
+}{
+	"go.mod": {"module library\ngo 1.27\n", 0o644}, "library.go": {"package library\n", 0o644},
+	"inner/inner.go": {"package inner\n", 0o644}, "inner/script": {"", 0o755},
+}
+
+// commitLibrary makes a git repository named library with one commit of libraryFiles, and returns its directory.
+func commitLibrary(t *testing.T) string {
+	clone := filepath.Join(t.TempDir(), "library")
+	for name, file := range libraryFiles {
+		path := filepath.Join(clone, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(file.content), file.mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, arguments := range [][]string{{"init", "-q", "-b", "main"}, {"add", "."},
+		{"-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "-q", "-m", "Add the library"}} {
+		git := exec.Command("git", append([]string{"-C", clone}, arguments...)...)
+		git.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_SYSTEM="+os.DevNull)
+		if written, err := git.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed with %v and wrote %s.", arguments, err, written)
+		}
+	}
+	return clone
+}
+
+// requireLibraryFiles fails unless the directory holds libraryFiles under the library's name.
+func requireLibraryFiles(t *testing.T, directory string) {
+	t.Helper()
+	for name, file := range libraryFiles {
+		path := filepath.Join(directory, "library", name)
+		unpacked, err := os.Stat(path)
+		if err != nil || unpacked.Mode().Perm() != file.mode {
+			t.Errorf("The unpacked %s has the mode %v with the error %v.", name, unpacked, err)
+		}
+		if content, err := os.ReadFile(path); err != nil || string(content) != file.content {
+			t.Errorf("The unpacked %s holds %q with the error %v.", name, content, err)
+		}
+	}
+}
+
+func TestALibraryCompilesToNoProgramAndItsSourceUnpacksUnderItsName(t *testing.T) {
+	clone := commitLibrary(t)
+	programs := t.TempDir()
+	rootPackageName, err := compile(clone, programs)
+	compiled, _ := os.ReadDir(programs)
+	if err != nil || rootPackageName != "library" || len(compiled) != 0 {
+		t.Fatalf("The compile named the root package %q and made %d programs with the error %v.", rootPackageName, len(compiled), err)
+	}
+	if err := os.WriteFile(filepath.Join(clone, "uncommitted"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := archiveSource(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory := t.TempDir()
+	if err := unpackSource(bytes.NewReader(archive), directory, "library"); err != nil {
+		t.Fatal(err)
+	}
+	requireLibraryFiles(t, directory)
+	if _, err := os.Stat(filepath.Join(directory, "library", "uncommitted")); !os.IsNotExist(err) {
+		t.Errorf("The archive holds a file outside the commit: %v.", err)
+	}
+	if err := unpackSource(bytes.NewReader(archive), directory, "library"); err == nil {
+		t.Error("An unpack over the unpacked files succeeded.")
+	}
+}
+
+func TestUnpackSourceRefusesMembersOutsideTheLibrary(t *testing.T) {
+	for _, member := range []tar.Header{
+		{Name: "starter", Typeflag: tar.TypeReg, Mode: 0o755},
+		{Name: "other/file.go", Typeflag: tar.TypeReg, Mode: 0o644},
+		{Name: "library/../../escaped", Typeflag: tar.TypeReg, Mode: 0o644},
+		{Name: "/library/absolute", Typeflag: tar.TypeReg, Mode: 0o644},
+		{Name: "library/link", Typeflag: tar.TypeSymlink, Linkname: "/etc"},
+	} {
+		var archive bytes.Buffer
+		compressor := gzip.NewWriter(&archive)
+		writer := tar.NewWriter(compressor)
+		if err := writer.WriteHeader(&member); err != nil {
+			t.Fatal(err)
+		}
+		writer.Close()
+		compressor.Close()
+		directory := filepath.Join(t.TempDir(), "sources")
+		if err := os.Mkdir(directory, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := unpackSource(&archive, directory, "library"); err == nil {
+			t.Errorf("The member %q was accepted.", member.Name)
+		}
+		for _, searched := range []string{directory, filepath.Dir(directory)} {
+			if entries, err := os.ReadDir(searched); err != nil || len(entries) != map[string]int{directory: 0, filepath.Dir(directory): 1}[searched] {
+				t.Errorf("The member %q left %d entries in %s with the error %v.", member.Name, len(entries), searched, err)
+			}
+		}
+	}
+}
+
+func TestFetchModuleWaitsForTheSignedBuildOfTheHead(t *testing.T) {
+	clone := commitLibrary(t)
+	archive, err := archiveSource(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveFile := filepath.Join(t.TempDir(), "library-source.tar.gz")
+	if err := os.WriteFile(archiveFile, archive, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	account := &awsfake.Account{Key: key, Objects: map[string][]byte{}, Heads: map[string]string{"library": "head"},
+		Parameters: map[string]string{"/signed-go-build/library/bucket": "bucket", "/signed-go-build/library/key": "alias/key"}}
+	store := signedbuild.Store{Client: aws.Client{Region: "us-east-2", HTTPClient: &http.Client{Transport: account}}, Bucket: "bucket", KeyAlias: "alias/key"}
+	toolVersions := map[string]string{"go": "go1.27.5", "signed-go-build": "program"}
+	published := []signedbuild.Statement{
+		{Name: "library", Commit: "earlier", Versions: toolVersions},
+		{Name: "library", Commit: "head", Versions: map[string]string{"go": "go1.27.4", "signed-go-build": "program"}},
+		{Name: "library", Commit: "head", Versions: toolVersions},
+	}
+	pauses := 0
+	directory := t.TempDir()
+	commit, err := fetchModule(store.Client, "library", toolVersions, t.TempDir(), directory, func() {
+		if _, err := os.Stat(filepath.Join(directory, "library")); !os.IsNotExist(err) {
+			t.Errorf("The source was unpacked before the pause %d: %v.", pauses, err)
+		}
+		if err := store.Publish(published[pauses], archiveFile); err != nil {
+			t.Fatal(err)
+		}
+		pauses++
+	})
+	if err != nil || commit != "head" || pauses != 3 {
+		t.Fatalf("The fetch returned the commit %q after %d pauses with the error %v.", commit, pauses, err)
+	}
+	requireLibraryFiles(t, directory)
+
+	for path := range account.Objects {
+		if !strings.HasSuffix(path, "/latest") {
+			account.Objects[path] = []byte("changed")
+		}
+	}
+	changed := t.TempDir()
+	if _, err := fetchModule(store.Client, "library", toolVersions, t.TempDir(), changed, func() { t.Fatal("The fetch paused over a changed file.") }); err == nil {
+		t.Error("A changed source archive was accepted.")
+	}
+	if entries, err := os.ReadDir(changed); err != nil || len(entries) != 0 {
+		t.Errorf("A changed source archive left %d entries with the error %v.", len(entries), err)
 	}
 }
