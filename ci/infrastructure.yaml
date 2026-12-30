@@ -11,6 +11,10 @@ Parameters:
   SignedGoBuildRepository:
     Type: String
     Default: signed-go-build
+  ModuleRepositories:
+    Type: CommaDelimitedList
+    Default: ''
+    Description: The CodeCommit repositories of the repository's library modules, or nothing for a repository without one.
   GitHubTokenParameter:
     Type: String
     Default: /signed-go-build/github-token
@@ -27,6 +31,9 @@ Parameters:
   TestInstanceType:
     Type: String
     Default: m9g.2xlarge
+
+Conditions:
+  HasModules: !Not [!Equals [!Join ['', !Ref ModuleRepositories], '']]
 
 Resources:
   Bucket:
@@ -186,6 +193,65 @@ Resources:
             Resource:
               - !Sub ${Bucket.Arn}/test-results/*
               - !Sub ${Bucket.Arn}/logs/test.log
+
+  # A stack that names this repository among its modules reads where its builds are and which key signs them.
+  BucketParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /signed-go-build/${Repository}/bucket
+      Type: String
+      Value: !Ref Bucket
+  KeyParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /signed-go-build/${Repository}/key
+      Type: String
+      Value: !Ref SigningKeyAlias
+
+  # Only a module's own stack keeps objects under the module's name, and it keeps them in its own bucket. Fn::Join
+  # takes its delimiter as written, so each statement joins the list with its own prefix.
+  ModulePolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasModules
+    Properties:
+      PolicyName: modules
+      Roles:
+        - !Ref BuildRole
+        - !Ref TestRole
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: codecommit:GetBranch
+            Resource: !Split
+              - ','
+              - !Sub
+                - arn:aws:codecommit:*:*:${Names}
+                - Names: !Join [',arn:aws:codecommit:*:*:', !Ref ModuleRepositories]
+          - Effect: Allow
+            Action: ssm:GetParameters
+            Resource: !Split
+              - ','
+              - !Sub
+                - arn:aws:ssm:*:*:parameter/signed-go-build/${Names}/*
+                - Names: !Join ['/*,arn:aws:ssm:*:*:parameter/signed-go-build/', !Ref ModuleRepositories]
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Split
+              - ','
+              - !Sub
+                - arn:aws:s3:::*/${Names}/*
+                - Names: !Join ['/*,arn:aws:s3:::*/', !Ref ModuleRepositories]
+          - Effect: Allow
+            Action: kms:GetPublicKey
+            Resource: '*'
+            Condition:
+              ForAnyValue:StringEquals:
+                kms:ResourceAliases: !Split
+                  - ','
+                  - !Sub
+                    - alias/signed-go-build-${Names}
+                    - Names: !Join [',alias/signed-go-build-', !Ref ModuleRepositories]
 
   # The group admits outbound web traffic alone, which reaches every service that the instances call.
   SecurityGroup:
@@ -506,6 +572,7 @@ Resources:
               - Effect: Allow
                 Action: states:StartExecution
                 Resource: !Ref StateMachine
+  # A new commit of a module leaves a build out of date without a push to the repository.
   PushRule:
     Type: AWS::Events::Rule
     Properties:
@@ -514,9 +581,11 @@ Resources:
           - aws.codecommit
         detail-type:
           - CodeCommit Repository State Change
-        resources:
-          - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${Repository}
         detail:
+          repositoryName: !If
+            - HasModules
+            - !Split [',', !Join [',', [!Ref Repository, !Join [',', !Ref ModuleRepositories]]]]
+            - [!Ref Repository]
           event:
             - referenceCreated
             - referenceUpdated
