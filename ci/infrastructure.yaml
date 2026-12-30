@@ -11,6 +11,10 @@ Parameters:
   SignedGoBuildRepository:
     Type: String
     Default: signed-go-build
+  GoCIChecksRepository:
+    Type: String
+    Default: Go-CI-checks
+    Description: The CodeCommit repository of the Go-CI-checks package, which a repository's check command imports from ../Go-CI-checks.
   ModuleRepositories:
     Type: CommaDelimitedList
     Default: ''
@@ -33,6 +37,8 @@ Parameters:
     Default: m9g.2xlarge
 
 Conditions:
+  # The CI of Go-CI-checks itself already clones that repository.
+  ClonesGoCIChecks: !Not [!Equals [!Ref Repository, !Ref GoCIChecksRepository]]
   HasModules: !Not [!Equals [!Join ['', !Ref ModuleRepositories], '']]
 
 Resources:
@@ -178,6 +184,7 @@ Resources:
             Resource:
               - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${Repository}
               - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${SignedGoBuildRepository}
+              - !Sub arn:aws:codecommit:${AWS::Region}:${AWS::AccountId}:${GoCIChecksRepository}
           - Effect: Allow
             Action: s3:GetObject
             Resource: !Sub ${Bucket.Arn}/*
@@ -386,6 +393,7 @@ Resources:
                       ExecStart=dnf install -y -q git-core
                       ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
                       ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
+                      ${GoCIChecksClone}
                       ExecStart=/bin/bash /root/signed-go-build/ci/install-go
                       ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
                       ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository}${ModuleFlags}
@@ -401,6 +409,11 @@ Resources:
                   - !Sub
                     - ' -module ${Names}'
                     - Names: !Join [' -module ', !Ref ModuleRepositories]
+                  - ''
+                # The check command of the repository imports Go-CI-checks from the directory beside its clone.
+                GoCIChecksClone: !If
+                  - ClonesGoCIChecks
+                  - !Sub 'ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${GoCIChecksRepository} /root/Go-CI-checks'
                   - ''
 
   StateMachineRole:
