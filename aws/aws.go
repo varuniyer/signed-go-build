@@ -4,10 +4,12 @@ package aws
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -138,6 +140,29 @@ func (c Client) Call(service, target string, request, reply any) error {
 	return json.NewDecoder(response.Body).Decode(reply)
 }
 
+// CallEC2 sends an action of EC2's Query protocol at version 2016-11-15, with its parameters as names and values
+// in turn. reply takes the XML of the answer, and a nil reply leaves the answer unread.
+func (c Client) CallEC2(action string, reply any, parameters ...string) error {
+	form := url.Values{"Action": {action}, "Version": {"2016-11-15"}}
+	for i := 0; i < len(parameters); i += 2 {
+		form.Set(parameters[i], parameters[i+1])
+	}
+	body := []byte(form.Encode())
+	response, err := c.send("ec2", "POST", c.host("ec2"), "/", map[string]string{"content-type": "application/x-www-form-urlencoded"},
+		digest.Of(body), bytes.NewReader(body), int64(len(body)))
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return newResponseError(action, response)
+	}
+	if reply == nil {
+		return nil
+	}
+	return xml.NewDecoder(response.Body).Decode(reply)
+}
+
 // The object methods take keys of letters, digits, ".", "_", "-", and "/", which a path holds as they are.
 func (c Client) sendObject(method, bucket, key string, headers map[string]string, bodySHA256 string, body io.Reader, size int64) (*http.Response, error) {
 	return c.send("s3", method, c.host(bucket+".s3"), "/"+key, headers, bodySHA256, body, size)
@@ -156,6 +181,22 @@ func (c Client) GetObject(bucket, key string) (io.ReadCloser, error) {
 		return nil, ErrMissing
 	}
 	return nil, newResponseError("GetObject", response)
+}
+
+// HoldsObject reports whether the bucket holds the object. A role without s3:ListBucket gets 403 for an absent one.
+func (c Client) HoldsObject(bucket, key string) (bool, error) {
+	response, err := c.sendObject("GET", bucket, key, map[string]string{}, digest.Of(nil), nil, 0)
+	if err != nil {
+		return false, err
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusOK:
+		return true, nil
+	case http.StatusNotFound, http.StatusForbidden:
+		return false, nil
+	}
+	return false, newResponseError("GetObject", response)
 }
 
 // PutObject writes size bytes of body, whose SHA-256 is bodySHA256. With create set, the key must be new.
