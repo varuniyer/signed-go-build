@@ -39,20 +39,28 @@ func trimmedOutput(c *exec.Cmd) (string, error) {
 	return strings.TrimSpace(string(written)), err
 }
 
-// compile builds the programs of the clone into the directory. A program's module stands at the clone's root, and an
-// init's in init/. The modules import only the standard library, so the compile runs with module downloads off.
-func compile(clone, directory string) error {
+// compile builds the clone's programs into the directory and returns the name of the clone's root package, which is
+// empty for a root without Go files. A program's module stands at the clone's root, and an init's in init/. They
+// import only the standard library and library modules beside the clone, so the compile runs with module downloads off.
+func compile(clone, directory string) (string, error) {
 	environment := []string{"CGO_ENABLED=0", "GOPROXY=off", "GOFLAGS=-trimpath -buildvcs=false"}
 	if _, err := os.Stat(filepath.Join(clone, "init", "go.mod")); err == nil {
 		if err := command(filepath.Join(clone, "init"), environment, "go", "build", "-o", directory+"/", "./...").Run(); err != nil {
-			return err
+			return "", err
 		}
 	}
 	rootPackageName, err := trimmedOutput(command(clone, environment, "go", "list", "-e", "-f", "{{.Name}}", "."))
 	if err != nil || rootPackageName != "main" {
-		return err
+		return rootPackageName, err
 	}
-	return command(clone, environment, "go", "build", "-o", filepath.Join(directory, filepath.Base(clone)), ".").Run()
+	return rootPackageName, command(clone, environment, "go", "build", "-o", filepath.Join(directory, filepath.Base(clone)), ".").Run()
+}
+
+// The archive holds the files of the head commit alone, whatever the working tree adds.
+func archiveSource(clone string) ([]byte, error) {
+	archiving := command(clone, nil, "git", "archive", "--format=tar.gz", "--prefix="+filepath.Base(clone)+"/", "HEAD")
+	archiving.Stdout = nil
+	return archiving.Output()
 }
 
 // archivePrograms returns a gzip-compressed tar of the directory's files, each executable and owned by root.
@@ -199,14 +207,25 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	if err := os.Mkdir(programs, 0o755); err != nil {
 		return err
 	}
-	if err := compile(*clone, programs); err != nil {
-		return err
-	}
-	archive, err := archivePrograms(programs)
+	rootPackageName, err := compile(*clone, programs)
 	if err != nil {
 		return err
 	}
+	compiled, err := os.ReadDir(programs)
+	if err != nil {
+		return err
+	}
+	var archive []byte
 	archiveName := repository + "-linux-arm64.tar.gz"
+	if len(compiled) == 0 && rootPackageName != "" && rootPackageName != "main" {
+		archiveName = repository + "-source.tar.gz"
+		archive, err = archiveSource(*clone)
+	} else {
+		archive, err = archivePrograms(programs)
+	}
+	if err != nil {
+		return err
+	}
 	archiveFile := filepath.Join(work, archiveName)
 	if err := os.WriteFile(archiveFile, archive, 0o644); err != nil {
 		return err

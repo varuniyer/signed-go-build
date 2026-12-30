@@ -30,8 +30,8 @@ func TestCompileAndArchiveTakeTheRootAndInitPrograms(t *testing.T) {
 		}
 	}
 	programs := t.TempDir()
-	if err := compile(clone, programs); err != nil {
-		t.Fatal(err)
+	if rootPackageName, err := compile(clone, programs); err != nil || rootPackageName != "project" {
+		t.Fatalf("The compile named the root package %q with the error %v.", rootPackageName, err)
 	}
 	archive, err := archivePrograms(programs)
 	if err != nil {

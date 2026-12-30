@@ -6,6 +6,8 @@ Each instance stops early while the signed build is up to date, which means it h
 
 The build instance compiles the program at the repository's root and the programs of its `init/` module into one `REPOSITORY-linux-arm64.tar.gz`. After a passed result, it publishes the archive as a signed build under the stack's own KMS key (see [Signed builds](signed-builds.md)). It then creates a GitHub release with the archive and its `SHA256SUMS` (see [GitHub releases](github-releases.md)). Each job's last log is at `logs/` in the bucket.
 
+For a repository that holds library packages alone, the build instance publishes `REPOSITORY-source.tar.gz` instead, which holds the files of the head commit under the repository's name.
+
 Each result is an empty object at `test-results/RUN/GO-COMMIT-passed` or `-failed`, which names the state machine's run. The launch templates give the jobs their flags, and `signed-go-build ci` with a missing flag prints them.
 
 Each instance installs `git` with `dnf`. [`ci/install-go`](../ci/install-go) then unpacks go.dev's newest release under Google's signature, and the Fedora image holds the AWS CLI and `gpg`.
