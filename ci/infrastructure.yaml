@@ -295,38 +295,46 @@ Resources:
               - Key: Name
                 Value: !Ref AWS::StackName
         UserData:
-          Fn::Base64: !Sub |
-            #cloud-config
-            # cloud-init writes the unit and reboots, and systemd runs each of its commands as an argument list, stopping
-            # at the first failure.
-            write_files:
-              - path: /etc/systemd/system/multi-user.target.d/ci.conf
-                content: |
-                  [Unit]
-                  Wants=ci.service
-              - path: /etc/systemd/system/ci.service
-                content: |
-                  [Unit]
-                  Wants=network-online.target
-                  After=network-online.target
-                  [Service]
-                  Type=oneshot
-                  Environment=HOME=/root PATH=/usr/local/go-bootstrap/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
-                  StandardOutput=append:/var/log/ci.log
-                  StandardError=append:/var/log/ci.log
-                  # The instance terminates when it powers off, at the latest after three hours.
-                  ExecStart=shutdown -h +180
-                  ExecStart=dnf install -y -q git-core
-                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
-                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
-                  ExecStart=/bin/bash /root/signed-go-build/ci/install-go
-                  ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
-                  ExecStart=/usr/local/bin/signed-go-build ci build -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -github ${GitHubRepository} -token-parameter ${GitHubTokenParameter}
-                  ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
-                  ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/build.log
-                  ExecStopPost=shutdown -h now
-            power_state:
-              mode: reboot
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #cloud-config
+                # cloud-init writes the unit and reboots, and systemd runs each of its commands as an argument list, stopping
+                # at the first failure.
+                write_files:
+                  - path: /etc/systemd/system/multi-user.target.d/ci.conf
+                    content: |
+                      [Unit]
+                      Wants=ci.service
+                  - path: /etc/systemd/system/ci.service
+                    content: |
+                      [Unit]
+                      Wants=network-online.target
+                      After=network-online.target
+                      [Service]
+                      Type=oneshot
+                      Environment=HOME=/root PATH=/usr/local/go-bootstrap/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+                      StandardOutput=append:/var/log/ci.log
+                      StandardError=append:/var/log/ci.log
+                      # The instance terminates when it powers off, at the latest after three hours.
+                      ExecStart=shutdown -h +180
+                      ExecStart=dnf install -y -q git-core
+                      ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
+                      ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
+                      ExecStart=/bin/bash /root/signed-go-build/ci/install-go
+                      ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
+                      ExecStart=/usr/local/bin/signed-go-build ci build -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -github ${GitHubRepository} -token-parameter ${GitHubTokenParameter}${ModuleFlags}
+                      ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
+                      ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/build.log
+                      ExecStopPost=shutdown -h now
+                power_state:
+                  mode: reboot
+              - ModuleFlags: !If
+                  - HasModules
+                  - !Sub
+                    - ' -module ${Names}'
+                    - Names: !Join [' -module ', !Ref ModuleRepositories]
+                  - ''
   # The user data repeats the steps of BuildLaunchTemplate, whose comments explain them, because each launch
   # template's user data stands alone.
   TestLaunchTemplate:
@@ -355,35 +363,45 @@ Resources:
               - Key: Name
                 Value: !Ref AWS::StackName
         UserData:
-          Fn::Base64: !Sub |
-            #cloud-config
-            write_files:
-              - path: /etc/systemd/system/multi-user.target.d/ci.conf
-                content: |
-                  [Unit]
-                  Wants=ci.service
-              - path: /etc/systemd/system/ci.service
-                content: |
-                  [Unit]
-                  Wants=network-online.target
-                  After=network-online.target
-                  [Service]
-                  Type=oneshot
-                  Environment=HOME=/root PATH=/usr/local/go-bootstrap/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
-                  StandardOutput=append:/var/log/ci.log
-                  StandardError=append:/var/log/ci.log
-                  ExecStart=shutdown -h +180
-                  ExecStart=dnf install -y -q git-core
-                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
-                  ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
-                  ExecStart=/bin/bash /root/signed-go-build/ci/install-go
-                  ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
-                  ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository}
-                  ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
-                  ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/test.log
-                  ExecStopPost=shutdown -h now
-            power_state:
-              mode: reboot
+          Fn::Base64:
+            Fn::Sub:
+              - |
+                #cloud-config
+                write_files:
+                  - path: /etc/systemd/system/multi-user.target.d/ci.conf
+                    content: |
+                      [Unit]
+                      Wants=ci.service
+                  - path: /etc/systemd/system/ci.service
+                    content: |
+                      [Unit]
+                      Wants=network-online.target
+                      After=network-online.target
+                      [Service]
+                      Type=oneshot
+                      Environment=HOME=/root PATH=/usr/local/go-bootstrap/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+                      StandardOutput=append:/var/log/ci.log
+                      StandardError=append:/var/log/ci.log
+                      ExecStart=shutdown -h +180
+                      ExecStart=dnf install -y -q git-core
+                      ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${SignedGoBuildRepository} /root/signed-go-build
+                      ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
+                      ExecStart=/bin/bash /root/signed-go-build/ci/install-go
+                      ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
+                      ExecStart=/usr/local/bin/signed-go-build ci test -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository}${ModuleFlags}
+                      ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
+                      ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/test.log
+                      ExecStopPost=shutdown -h now
+                power_state:
+                  mode: reboot
+              # CloudFormation evaluates a function only in the property that holds it, and a template has no variables,
+              # so each launch template states the flags.
+              - ModuleFlags: !If
+                  - HasModules
+                  - !Sub
+                    - ' -module ${Names}'
+                    - Names: !Join [' -module ', !Ref ModuleRepositories]
+                  - ''
 
   StateMachineRole:
     Type: AWS::IAM::Role

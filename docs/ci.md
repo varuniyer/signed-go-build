@@ -33,3 +33,4 @@ You need the CodeCommit repositories `signed-go-build` and the one to build, eac
    aws cloudformation deploy --template-file ci/infrastructure.yaml --stack-name signed-go-build-REPOSITORY --capabilities CAPABILITY_IAM \
        --parameter-overrides Repository=REPOSITORY GitHubRepository=OWNER/REPOSITORY "VpcId=$VPC" "ImageId=$IMAGE"
    ```
+   For a repository with library modules, add `ModuleRepositories=MODULE,MODULE` to the overrides. Its instances wait for a module's first signed build, so deploy each module's stack too.
