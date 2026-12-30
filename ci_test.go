@@ -7,6 +7,8 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -80,6 +82,9 @@ func TestWaitForResultReturnsTheRecordedResult(t *testing.T) {
 		err := waitForResult(client, "bucket", "run-", func() { recorded = true })
 		if (err == nil) != passes || !recorded {
 			t.Errorf("The result %s gave %v.", result, err)
+		}
+		if state, _ := commitStatus(err); state != map[bool]string{true: "success", false: "failure"}[passes] {
+			t.Errorf("The result %s gave the state %s.", result, state)
 		}
 	}
 }
@@ -255,5 +260,11 @@ func TestFetchModuleWaitsForTheSignedBuildOfTheHead(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(changed); err != nil || len(entries) != 0 {
 		t.Errorf("A changed source archive left %d entries with the error %v.", len(entries), err)
+	}
+}
+
+func TestCommitStatusReportsAStoppedJobAsAnError(t *testing.T) {
+	if state, _ := commitStatus(fmt.Errorf("The compile failed: %w", errors.New("exit status 1"))); state != "error" {
+		t.Errorf("A stopped job gave the state %s.", state)
 	}
 }

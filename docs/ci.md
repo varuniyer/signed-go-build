@@ -6,6 +6,8 @@ Each instance stops early while the signed build is up to date, which means it h
 
 The build instance compiles the program at the repository's root and the programs of its `init/` module into one `REPOSITORY-linux-arm64.tar.gz`. After a passed result, it publishes the archive as a signed build under the stack's own KMS key (see [Signed builds](signed-builds.md)). It then creates a GitHub release with the archive and its `SHA256SUMS` (see [GitHub releases](github-releases.md)). Each job's last log is at `logs/` in the bucket.
 
+A build instance that holds the GitHub token records its result as the status `CI` of the commit at GitHub, which shows it beside the commit. The state is `success` once the build and the release are published, `failure` when the check failed, and `error` when the job stopped for another reason. A job that stops before it reads the token, or on an instance that ends first, records nothing.
+
 For a repository that holds library packages alone, the build instance publishes `REPOSITORY-source.tar.gz` instead, which holds the files of the head commit under the repository's name.
 
 A repository whose go.mod replaces such a library module with `../MODULE` names the module's CodeCommit repository in its stack's `ModuleRepositories`, a list. Each stack records its bucket and its key's alias in Parameter Store, as `/signed-go-build/REPOSITORY/bucket` and `/signed-go-build/REPOSITORY/key`, where both instances read them for each module.
@@ -22,7 +24,7 @@ Each instance installs `git` with `dnf`. [`ci/install-go`](../ci/install-go) the
 
 You need the CodeCommit repositories `signed-go-build` and the one to build, each with a `main` branch. You need the same commit on GitHub too, because the release tags it there.
 
-1. Store a GitHub token that may write the releases, from a file, so the token stays off the command line. Without it, a run publishes the signed build alone.
+1. Store a GitHub token that may write the releases and the commit statuses, from a file, so the token stays off the command line. A fine-grained token takes the repository permissions Contents and Commit statuses, each with write access. Without the token, a run publishes the signed build alone.
    ```
    aws ssm put-parameter --name /signed-go-build/github-token --type SecureString --value file://token
    ```

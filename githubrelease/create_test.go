@@ -111,3 +111,19 @@ func TestCreateReleaseLinksProjectReleasesAndListsTheRest(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateCommitStatusPostsTheStateAndFailsOnARefusal(t *testing.T) {
+	const line = "POST https://api.github.com/repos/owner/repo/statuses/abc"
+	github := fakeGitHub{responses: map[string]string{line: "{}"}, bodies: map[string]string{}}
+	client := Client{Token: "token", HTTPClient: &http.Client{Transport: github}}
+	if err := client.CreateCommitStatus("owner/repo", "abc", "success", "CI", "The check passed."); err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"context":"CI","description":"The check passed.","state":"success"}`; github.bodies[line] != want {
+		t.Errorf("The request's body is %s.", github.bodies[line])
+	}
+	// The fake answers 404 for a commit that it lacks, as GitHub answers 422 for one.
+	if err := client.CreateCommitStatus("owner/repo", "absent", "success", "CI", "The check passed."); err == nil {
+		t.Error("A refused status gave no error.")
+	}
+}

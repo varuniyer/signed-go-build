@@ -1,4 +1,5 @@
-// Package githubrelease creates GitHub releases whose notes list what changed since the previous release.
+// Package githubrelease creates GitHub releases whose notes list what changed since the previous release, and records
+// a commit's status.
 package githubrelease
 
 import (
@@ -54,6 +55,17 @@ func (c Client) sendWithStatus(status int, method, address, contentType string, 
 		err = statusError(method, address, got, responseBody)
 	}
 	return responseBody, err
+}
+
+// CreateCommitStatus records a state for the commit, one of error, failure, pending, and success, which GitHub shows
+// beside the commit under the context's name. https://docs.github.com/en/rest/commits/statuses
+func (c Client) CreateCommitStatus(repository, commit, state, context, description string) error {
+	body, err := json.Marshal(map[string]string{"state": state, "context": context, "description": description})
+	if err != nil {
+		return err
+	}
+	_, err = c.sendWithStatus(http.StatusCreated, http.MethodPost, apiBase+repository+"/statuses/"+commit, "application/json", body)
+	return err
 }
 
 type githubRelease struct {

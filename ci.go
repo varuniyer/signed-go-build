@@ -191,6 +191,19 @@ func archivePrograms(directory string) ([]byte, error) {
 	return archive.Bytes(), nil
 }
 
+var errCheckFailed = errors.New("The repository's check failed, so the build stops before publishing.")
+
+// commitStatus returns the state and the description that the build job records at GitHub for its result.
+func commitStatus(failure error) (state, description string) {
+	switch {
+	case failure == nil:
+		return "success", "The check passed, and the signed build is published."
+	case errors.Is(failure, errCheckFailed):
+		return "failure", "The check failed, so nothing is published."
+	}
+	return "error", "The build job stopped before it finished."
+}
+
 // waitForResult returns once the test instance records that the check passed, and fails when it records a failure.
 // The instance's shutdown timer bounds the wait.
 func waitForResult(client aws.Client, bucket, prefix string, pause func()) error {
@@ -205,7 +218,7 @@ func waitForResult(client aws.Client, bucket, prefix string, pause func()) error
 			}
 			body.Close()
 			if result == "failed" {
-				return errors.New("The repository's check failed, so the build stops before publishing.")
+				return errCheckFailed
 			}
 			return nil
 		}
@@ -215,8 +228,8 @@ func waitForResult(client aws.Client, bucket, prefix string, pause func()) error
 
 // runCI runs one job of a repository's CI on its own instance, from a clone of main whose directory has the
 // repository's name. The test job records a result, which the build job waits for. Both jobs take each -module, a
-// library module, from its signed build.
-func runCI(arguments []string, httpClient *http.Client) error {
+// library module, from its signed build. A build job that holds a GitHub token records its result at GitHub.
+func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR [-module M]..., with -github and -token-parameter for build"
 	if len(arguments) == 0 || (arguments[0] != "build" && arguments[0] != "test") {
 		return errors.New(usage)
@@ -282,6 +295,18 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	if err == nil && whyOutOfDate(latest, &commit, versions, nil) == "" {
 		log.Printf("The signed build of %s is up to date, so this instance has nothing to do.", repository)
 		return nil
+	}
+	var held struct{ Parameters []struct{ Value string } }
+	if job == "build" {
+		if err := store.Client.Call("ssm", "AmazonSSM.GetParameters", map[string]any{"Names": []string{*tokenParameter}, "WithDecryption": true}, &held); err != nil {
+			return err
+		}
+		if len(held.Parameters) == 1 {
+			defer func() {
+				state, description := commitStatus(jobFailure)
+				jobFailure = errors.Join(jobFailure, githubrelease.Client{Token: held.Parameters[0].Value, HTTPClient: httpClient}.CreateCommitStatus(*github, commit, state, "CI", description))
+			}()
+		}
 	}
 	goRoot, err := trimmedOutput(command("/", []string{"GOTOOLCHAIN=" + goVersion}, "go", "env", "GOROOT"))
 	if err != nil {
@@ -356,10 +381,6 @@ func runCI(arguments []string, httpClient *http.Client) error {
 	}
 	if err := store.Publish(signedbuild.Statement{Name: repository, Commit: commit, Versions: versions,
 		Built: time.Now().UTC().Truncate(time.Second)}, archiveFile); err != nil {
-		return err
-	}
-	var held struct{ Parameters []struct{ Value string } }
-	if err := store.Client.Call("ssm", "AmazonSSM.GetParameters", map[string]any{"Names": []string{*tokenParameter}, "WithDecryption": true}, &held); err != nil {
 		return err
 	}
 	if len(held.Parameters) == 0 {
