@@ -17,7 +17,7 @@ You need Go 1.27 or newer, AWS credentials, an S3 bucket, an `ECC_NIST_P256` KMS
    signed-go-build publish -region R -bucket B -key alias/KEY -name NAME -commit C -version go=V FILE
    signed-go-build fetch -region R -bucket B -key alias/KEY -name NAME -repository REPO -version go=V FILE
    ```
-3. Run the checks, which also cover the commands in `ci/` and so need the checkout that [CI](docs/ci.md#deploy-a-repositorys-ci) names:
+3. Run the checks, which also cover the commands in `ci/` and so need the checkouts that [CI](docs/ci.md#deploy-a-repositorys-ci) names:
    ```
    go run ./check
    ```

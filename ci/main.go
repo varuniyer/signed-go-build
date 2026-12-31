@@ -1,4 +1,4 @@
-// Command ci holds the two commands that an operator runs for the CI stacks of the repositories in stacks.json:
+// Command ci holds the two commands that an operator runs for the CI stacks of the repositories in stacks.toml:
 // set-github-tokens stores the GitHub token of each repository that the operator chooses, and deploy-stacks creates
 // or updates each repository's stack of infrastructure.yaml.
 package main
@@ -24,13 +24,14 @@ import (
 	"time"
 
 	pbkdf2passwords "PBKDF2-passwords"
+	tomltojson "TOML-to-JSON"
 	"signed-go-build/aws"
 )
 
 //go:embed infrastructure.yaml
 var template string
 
-//go:embed stacks.json
+//go:embed stacks.toml
 var stacksFile []byte
 
 type stacksConfiguration struct {
@@ -46,18 +47,22 @@ func (held stacksConfiguration) repositories() []string {
 // A CodeCommit repository's name becomes part of a parameter's name and
 // of a stack's, and the release part of an AMI filter, so each is held to the characters of a name.
 func readStacksConfiguration(content []byte) (stacksConfiguration, error) {
+	converted, err := tomltojson.Convert(content)
+	if err != nil {
+		return stacksConfiguration{}, fmt.Errorf("stacks.toml must hold the TOML that TOML-to-JSON converts: %w", err)
+	}
 	var held stacksConfiguration
-	decoder := json.NewDecoder(bytes.NewReader(content))
+	decoder := json.NewDecoder(bytes.NewReader(converted))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&held); err != nil {
-		return stacksConfiguration{}, fmt.Errorf("stacks.json must hold fedora_release and github_repositories alone: %w", err)
+		return stacksConfiguration{}, fmt.Errorf("stacks.toml must hold fedora_release and github_repositories alone: %w", err)
 	}
 	if !regexp.MustCompile(`^[0-9]+$`).MatchString(held.FedoraRelease) {
-		return stacksConfiguration{}, fmt.Errorf("The fedora_release of stacks.json must be a number, and it is %q.", held.FedoraRelease)
+		return stacksConfiguration{}, fmt.Errorf("The fedora_release of stacks.toml must be a number, and it is %q.", held.FedoraRelease)
 	}
 	for repository, github := range held.GitHubRepositories {
 		if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`).MatchString(repository) || !regexp.MustCompile(`^[^/\s]+/[^/\s]+$`).MatchString(github) {
-			return stacksConfiguration{}, fmt.Errorf("stacks.json must name a CodeCommit repository and its GitHub repository as OWNER/REPO, and it holds %q and %q.", repository, github)
+			return stacksConfiguration{}, fmt.Errorf("stacks.toml must name a CodeCommit repository and its GitHub repository as OWNER/REPO, and it holds %q and %q.", repository, github)
 		}
 	}
 	return held, nil
@@ -174,7 +179,7 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 				continue
 			}
 			if _, ok := held.GitHubRepositories[module]; !ok {
-				return fmt.Errorf("stacks.json must name %s, because the go.mod of %s replaces it and the instances of %s wait for its signed build.", module, repository, repository)
+				return fmt.Errorf("stacks.toml must name %s, because the go.mod of %s replaces it and the instances of %s wait for its signed build.", module, repository, repository)
 			}
 			modules[repository] = append(modules[repository], module)
 		}
@@ -210,7 +215,7 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 			return !deployedStacks[repository] && !slices.ContainsFunc(modules[repository], func(module string) bool { return !deployedStacks[module] })
 		})
 		if next < 0 {
-			return errors.New("Each repository of stacks.json must follow its library modules, and the go.mod files of the remaining ones replace each other in a circle.")
+			return errors.New("Each repository of stacks.toml must follow its library modules, and the go.mod files of the remaining ones replace each other in a circle.")
 		}
 		repository := repositories[next]
 		deployedStacks[repository] = true

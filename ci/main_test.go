@@ -291,7 +291,7 @@ func TestDeployStacksStopsBeforeItsFirstWrite(t *testing.T) {
 	}{
 		{"a release without an AMI", func(_ *fakeRegion, held *stacksConfiguration) { held.FedoraRelease = "44" }, "Fedora Cloud 44"},
 		{"a region without a default VPC", func(region *fakeRegion, _ *stacksConfiguration) { region.defaultVPCs = nil }, "default VPC"},
-		{"a module that stacks.json leaves out", func(_ *fakeRegion, held *stacksConfiguration) { delete(held.GitHubRepositories, "second-library") }, "stacks.json must name second-library"},
+		{"a module that stacks.toml leaves out", func(_ *fakeRegion, held *stacksConfiguration) { delete(held.GitHubRepositories, "second-library") }, "stacks.toml must name second-library"},
 		{"modules that replace each other", func(region *fakeRegion, _ *stacksConfiguration) {
 			region.Files["second-library/go.mod"] = goMod("first-library")
 		}, "in a circle"},
@@ -305,22 +305,23 @@ func TestDeployStacksStopsBeforeItsFirstWrite(t *testing.T) {
 }
 
 func TestReadStacksConfigurationTakesTheCommittedFileAndRefusesAnotherForm(t *testing.T) {
-	committed, err := os.ReadFile("stacks.json")
+	committed, err := os.ReadFile("stacks.toml")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if held, err := readStacksConfiguration(committed); err != nil || len(held.GitHubRepositories) == 0 {
-		t.Fatalf("readStacksConfiguration returned %v and %v for the committed stacks.json.", held, err)
+		t.Fatalf("readStacksConfiguration returned %v and %v for the committed stacks.toml.", held, err)
 	}
-	held, err := readStacksConfiguration([]byte(`{"fedora_release": "45", "github_repositories": {"server": "owner/server"}}`))
+	held, err := readStacksConfiguration([]byte("fedora_release = \"45\"\n[github_repositories]\nserver = \"owner/server\"\n"))
 	if err != nil || held.FedoraRelease != "45" || !maps.Equal(held.GitHubRepositories, map[string]string{"server": "owner/server"}) {
 		t.Fatalf("readStacksConfiguration returned %v and %v for a file of one repository.", held, err)
 	}
 	for _, refused := range []string{
-		`{"fedora_release": "45", "github_repositories": {"server": "owner/server"}, "region": "us-east-2"}`,
-		`{"fedora_release": "*", "github_repositories": {"server": "owner/server"}}`,
-		`{"fedora_release": "45", "github_repositories": {"server/..": "owner/server"}}`,
-		`{"fedora_release": "45", "github_repositories": {"server": "server"}}`,
+		"region = \"us-east-2\"\nfedora_release = \"45\"\n[github_repositories]\nserver = \"owner/server\"\n",
+		"fedora_release = \"*\"\n[github_repositories]\nserver = \"owner/server\"\n",
+		"fedora_release = \"45\"\n[github_repositories]\n\"server/..\" = \"owner/server\"\n",
+		"fedora_release = \"45\"\n[github_repositories]\nserver = \"server\"\n",
+		"fedora_release = 45.0\n",
 	} {
 		if held, err := readStacksConfiguration([]byte(refused)); err == nil {
 			t.Fatalf("readStacksConfiguration returned %v for %s.", held, refused)

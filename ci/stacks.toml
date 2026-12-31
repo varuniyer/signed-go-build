@@ -1,0 +1,16 @@
+# The instances start from the newest AMI of this Fedora Cloud release.
+fedora_release = "45"
+
+# Each key is a CodeCommit repository that has a CI stack. Its value is the GitHub repository that takes the releases.
+[github_repositories]
+DAVid = "varuniyer/DAVid"
+DNS-01-certificates = "varuniyer/DNS-01-certificates"
+Diskey = "varuniyer/Diskey"
+EROFS-verity-image = "varuniyer/EROFS-verity-image"
+Go-CI-checks = "varuniyer/Go-CI-checks"
+PBKDF2-passwords = "varuniyer/PBKDF2-passwords"
+PHC-clock-sync = "varuniyer/PHC-clock-sync"
+SoloMail = "varuniyer/SoloMail"
+TCPair = "varuniyer/TCPair"
+TOML-to-JSON = "varuniyer/TOML-to-JSON"
+confined = "varuniyer/confined"
