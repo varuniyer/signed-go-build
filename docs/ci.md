@@ -24,15 +24,15 @@ Each instance installs `git` with `dnf`. [`ci/install-go`](../ci/install-go) the
 
 You need the CodeCommit repositories `signed-go-build` and the one to build, each with a `main` branch. You need the same commit on GitHub too, because the release tags it there.
 
-1. Store a GitHub token that may write the releases and the commit statuses, from a file, so the token stays off the command line. A fine-grained token takes the repository permissions Contents and Commit statuses, each with write access. Without the token, a run publishes the signed build alone.
+You also need the AWS CLI with a sign-in that can create IAM roles, because both commands below take its credentials, and a checkout of [PBKDF2-passwords](https://github.com/varuniyer/PBKDF2-passwords) beside this repository's, whose package the commands import for their prompt.
+
+1. Create a fine-grained GitHub token whose only access is the one repository, with the repository permissions Contents and Commit statuses, each with write access. Store it:
    ```
-   aws ssm put-parameter --name /signed-go-build/github-token --type SecureString --value file://token
+   go -C ci run . set-github-token -region REGION REPOSITORY
    ```
-2. Deploy the stack with the default VPC and the newest Fedora Cloud arm64 AMI.
+   The command reads the token at the terminal with the echo off and stores it as the SecureString `/signed-go-build/REPOSITORY/github-token`, which that stack's build role alone reads. A rerun with the same token writes nothing. Without the token, a run publishes the signed build alone.
+2. Deploy the stack:
    ```
-   VPC="$(aws ec2 describe-vpcs --filters Name=is-default,Values=true --query 'Vpcs[0].VpcId' --output text)"
-   IMAGE="$(aws ec2 describe-images --owners 125523088429 --filters 'Name=name,Values=Fedora-Cloud-Base-AmazonEC2.aarch64-45-*' --query 'sort_by(Images,&CreationDate)[-1].ImageId' --output text)"
-   aws cloudformation deploy --template-file ci/infrastructure.yaml --stack-name signed-go-build-REPOSITORY --capabilities CAPABILITY_IAM \
-       --parameter-overrides Repository=REPOSITORY GitHubRepository=OWNER/REPOSITORY "VpcId=$VPC" "ImageId=$IMAGE"
+   go -C ci run . deploy-stack -region REGION -github OWNER/REPOSITORY -fedora 45 REPOSITORY
    ```
-   For a repository with library modules, add `ModuleRepositories=MODULE,MODULE` to the overrides. Its instances wait for a module's first signed build, so deploy each module's stack too.
+   The command creates the stack `signed-go-build-REPOSITORY`, or updates it when its template or one of these parameters differs. It names the region's default VPC and the newest arm64 AMI of that Fedora Cloud release. It names the token's parameter. Its library modules are the `../MODULE` directories that the go.mod at the head of the repository's `main` replaces. Go-CI-checks and signed-go-build stay out of them. Every other parameter takes the template's default at each create and update. The instances wait for a module's first signed build, so deploy each module's stack too.

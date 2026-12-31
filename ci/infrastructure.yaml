@@ -10,10 +10,9 @@ Parameters:
     Description: The GitHub repository of the releases, as OWNER/REPO.
   SignedGoBuildRepository:
     Type: String
-    Default: signed-go-build
+    Description: The CodeCommit repository of signed-go-build, whose program the instances compile and run.
   GoCIChecksRepository:
     Type: String
-    Default: Go-CI-checks
     Description: The CodeCommit repository of the Go-CI-checks package, which a repository's check command imports from ../Go-CI-checks.
   ModuleRepositories:
     Type: CommaDelimitedList
@@ -21,7 +20,7 @@ Parameters:
     Description: The CodeCommit repositories of the repository's library modules, or nothing for a repository without one.
   GitHubTokenParameter:
     Type: String
-    Default: /signed-go-build/github-token
+    Description: The Parameter Store parameter of the repository's GitHub token, which the build role alone reads.
     AllowedPattern: /.+
   VpcId:
     Type: AWS::EC2::VPC::Id
@@ -235,13 +234,15 @@ Resources:
               - !Sub
                 - arn:aws:codecommit:*:*:${Names}
                 - Names: !Join [',arn:aws:codecommit:*:*:', !Ref ModuleRepositories]
+          # The grant names the two parameters, because the module's GitHub token stands beside them.
           - Effect: Allow
             Action: ssm:GetParameters
             Resource: !Split
               - ','
               - !Sub
-                - arn:aws:ssm:*:*:parameter/signed-go-build/${Names}/*
-                - Names: !Join ['/*,arn:aws:ssm:*:*:parameter/signed-go-build/', !Ref ModuleRepositories]
+                - arn:aws:ssm:*:*:parameter/signed-go-build/${Buckets}/bucket,arn:aws:ssm:*:*:parameter/signed-go-build/${Keys}/key
+                - Buckets: !Join ['/bucket,arn:aws:ssm:*:*:parameter/signed-go-build/', !Ref ModuleRepositories]
+                  Keys: !Join ['/key,arn:aws:ssm:*:*:parameter/signed-go-build/', !Ref ModuleRepositories]
           - Effect: Allow
             Action: s3:GetObject
             Resource: !Split
