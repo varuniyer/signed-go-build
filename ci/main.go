@@ -69,7 +69,7 @@ func readStacksConfiguration(content []byte) (stacksConfiguration, error) {
 }
 
 // The instances clone these two CodeCommit repositories themselves, so the stack's library modules are the other
-// directories that the repository's go.mod replaces.
+// modules that libraryModules finds.
 const (
 	signedGoBuildRepository = "signed-go-build"
 	goCIChecksRepository    = "Go-CI-checks"
@@ -160,6 +160,28 @@ func stackAfterOperation(client aws.Client, name string, pause func()) (stack, e
 	}
 }
 
+// libraryModules returns the CodeCommit repositories of the modules that a go.mod replaces with ../MODULE, and of those
+// that it requires as the GitHub repository that githubRepositories gives a CodeCommit repository.
+func libraryModules(goMod []byte, githubRepositories map[string]string) []string {
+	modules := []string{}
+	add := func(module string) {
+		if module != signedGoBuildRepository && module != goCIChecksRepository && !slices.Contains(modules, module) {
+			modules = append(modules, module)
+		}
+	}
+	for _, replaced := range regexp.MustCompile(`(?m)^\s*(?:replace\s+)?\S+\s+=>\s+\.\./([^/\s]+)\s*$`).FindAllSubmatch(goMod, -1) {
+		add(string(replaced[1]))
+	}
+	for _, required := range regexp.MustCompile(`(?m)^(?:require)?[ \t]+github\.com/(\S+) v\S+`).FindAllSubmatch(goMod, -1) {
+		for _, repository := range slices.Sorted(maps.Keys(githubRepositories)) {
+			if githubRepositories[repository] == string(required[1]) {
+				add(repository)
+			}
+		}
+	}
+	return modules
+}
+
 // deployStacks creates the CI stack of each repository, or updates it when its template or one of the parameters
 // that the command passes differs. docs/ci.md states the order of the stacks.
 func deployStacks(client aws.Client, held stacksConfiguration, pause func()) error {
@@ -172,16 +194,11 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 		if err := client.Call("codecommit", "CodeCommit_20150413.GetFile", map[string]string{"repositoryName": repository, "filePath": "go.mod", "commitSpecifier": "main"}, &goMod); err != nil {
 			return err
 		}
-		modules[repository] = []string{}
-		for _, replaced := range regexp.MustCompile(`(?m)^\s*(?:replace\s+)?\S+\s+=>\s+\.\./([^/\s]+)\s*$`).FindAllSubmatch(goMod.Content, -1) {
-			module := string(replaced[1])
-			if module == signedGoBuildRepository || module == goCIChecksRepository {
-				continue
-			}
+		modules[repository] = libraryModules(goMod.Content, held.GitHubRepositories)
+		for _, module := range modules[repository] {
 			if _, ok := held.GitHubRepositories[module]; !ok {
 				return fmt.Errorf("stacks.toml must name %s, because the go.mod of %s replaces it and the instances of %s wait for its signed build.", module, repository, repository)
 			}
-			modules[repository] = append(modules[repository], module)
 		}
 	}
 	var vpcs struct {

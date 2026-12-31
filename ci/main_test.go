@@ -328,3 +328,21 @@ func TestReadStacksConfigurationTakesTheCommittedFileAndRefusesAnotherForm(t *te
 		}
 	}
 }
+
+func TestLibraryModulesTakesReplacedDirectoriesAndRequiredGitHubRepositories(t *testing.T) {
+	repositories := map[string]string{"first-library": "owner/first", "second-library": "owner/second", "Go-CI-checks": "owner/Go-CI-checks"}
+	for _, held := range []struct {
+		goMod    string
+		expected []string
+	}{
+		{"module server\n\nrequire (\n\tgithub.com/other/first v1.0.0\n\tgithub.com/owner/Go-CI-checks v0.0.0-1-a\n\tgithub.com/owner/second v0.0.0-1-a\n)\n", []string{"second-library"}},
+		{"module server\n\nrequire github.com/owner/first v0.0.0-1-a\n", []string{"first-library"}},
+		{"module server\n\nrequire github.com/owner/first v0.0.0-1-a\n\nreplace github.com/owner/first => ../first-library\n", []string{"first-library"}},
+		{"module server\n\nrequire unnamed v0.0.0\n\nreplace unnamed => ../unnamed\n", []string{"unnamed"}},
+		{"module server\n", nil},
+	} {
+		if modules := libraryModules([]byte(held.goMod), repositories); !slices.Equal(modules, held.expected) {
+			t.Errorf("libraryModules returned %q for %q, and the test expected %q.", modules, held.goMod, held.expected)
+		}
+	}
+}

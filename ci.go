@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -161,6 +162,24 @@ func fetchModule(client aws.Client, module string, toolVersions map[string]strin
 	}
 }
 
+// replaceModules has the clone's go.mod replace a required module whose last path element names a module's directory
+// beside the clone with that directory, unless go.mod replaces it already.
+func replaceModules(clone string) error {
+	file := filepath.Join(clone, "go.mod")
+	content, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	text := string(content)
+	for _, required := range regexp.MustCompile(`(?m)^(?:require)?[ \t]+(\S+/([^/\s]+)) v\S+`).FindAllStringSubmatch(text, -1) {
+		module, name := required[1], required[2]
+		if _, err := os.Stat(filepath.Join(filepath.Dir(clone), name, "go.mod")); err == nil && !strings.Contains(text, module+" =>") {
+			text += "\nreplace " + module + " => ../" + name + "\n"
+		}
+	}
+	return os.WriteFile(file, []byte(text), 0o644)
+}
+
 // archivePrograms returns a gzip-compressed tar of the directory's files, each executable and owned by root.
 func archivePrograms(directory string) ([]byte, error) {
 	var archive bytes.Buffer
@@ -243,7 +262,7 @@ func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 	github := flags.String("github", "", "Name the GitHub repository as OWNER/REPO.")
 	tokenParameter := flags.String("token-parameter", "", "Name the Parameter Store parameter of the GitHub token.")
 	var modules []string
-	flags.Func("module", "Name a library module that the clone's go.mod replaces with ../MODULE, which is also its CodeCommit repository.", func(module string) error {
+	flags.Func("module", "Name a library module that the clone's go.mod requires, by its CodeCommit repository.", func(module string) error {
 		modules = append(modules, module)
 		return nil
 	})
@@ -339,6 +358,9 @@ func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 		}
 		resultPrefix += versions[module] + "-"
 		dependencies += "dependency " + module + " " + versions[module] + "\n"
+	}
+	if err := replaceModules(*clone); err != nil {
+		return err
 	}
 	if job == "test" {
 		// A canceled go run would leave the check running, so the check is built and then run.

@@ -268,3 +268,27 @@ func TestCommitStatusReportsAStoppedJobAsAnError(t *testing.T) {
 		t.Errorf("A stopped job gave the state %s.", state)
 	}
 }
+
+func TestReplaceModulesNamesTheDirectoriesBesideTheClone(t *testing.T) {
+	const pinned = "module example.com/owner/server\n\ngo 1.27\n\nrequire (\n\texample.com/other/absent v1.3.1\n\texample.com/owner/library v0.0.0-1-a\n)\n"
+	const line = "\nreplace example.com/owner/library => ../library\n"
+	const short = "module short\n\nrequire library v0.0.0\n\nreplace library => ../library\n"
+	for held, expected := range map[string]string{pinned: pinned + line, pinned + line: pinned + line, short: short} {
+		directory := t.TempDir()
+		for name, content := range map[string]string{"server": held, "library": "module example.com/owner/library\n"} {
+			if err := os.Mkdir(filepath.Join(directory, name), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(directory, name, "go.mod"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		clone := filepath.Join(directory, "server")
+		if err := replaceModules(clone); err != nil {
+			t.Fatal(err)
+		}
+		if written, err := os.ReadFile(filepath.Join(clone, "go.mod")); err != nil || string(written) != expected {
+			t.Errorf("replaceModules wrote %q with the error %v, and the test expected %q.", written, err, expected)
+		}
+	}
+}
