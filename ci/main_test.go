@@ -133,7 +133,7 @@ func (f *fakeRegion) RoundTrip(request *http.Request) (*http.Response, error) {
 			Template string   `xml:"GetTemplateResult>TemplateBody"`
 		}{Template: f.stacks[named].template})
 	case "CreateStack", "UpdateStack":
-		f.writes = append(f.writes, form.Get("Action"))
+		f.writes = append(f.writes, form.Get("Action")+" "+form.Get("StackName"))
 		if (form.Get("Action") == "CreateStack") != (named < 0) {
 			return answer(http.StatusBadRequest, missing)
 		}
@@ -156,27 +156,21 @@ func (f *fakeRegion) RoundTrip(request *http.Request) (*http.Response, error) {
 	}{})
 }
 
-func newFakeRegion() (*fakeRegion, aws.Client) {
+func goMod(modules ...string) []byte {
+	content := "module tested\n\ngo 1.27\n\nreplace (\n\tGo-CI-checks => ../Go-CI-checks\n\tsigned-go-build => ../signed-go-build\n)\n"
+	for _, module := range modules {
+		content += "\nreplace " + module + " => ../" + module + "\n"
+	}
+	return []byte(content)
+}
+
+func newFakeRegion() (*fakeRegion, aws.Client, stacksConfiguration) {
 	region := &fakeRegion{
-		Account: &awsfake.Account{Parameters: map[string]string{}, Files: map[string][]byte{"server/go.mod": []byte(`module server
-
-go 1.27
-
-require (
-	Go-CI-checks v0.0.0
-	first-library v0.0.0
-	second-library v0.0.0
-	signed-go-build v0.0.0
-)
-
-replace (
-	Go-CI-checks => ../Go-CI-checks
-	first-library => ../first-library
-	signed-go-build => ../signed-go-build
-)
-
-replace second-library => ../second-library
-`)}},
+		Account: &awsfake.Account{Parameters: map[string]string{}, Files: map[string][]byte{
+			"server/go.mod":         goMod("first-library", "second-library"),
+			"first-library/go.mod":  goMod("second-library"),
+			"second-library/go.mod": goMod(),
+		}},
 		defaultVPCs: []string{"vpc-default"},
 		images: []fakeImage{
 			{fedoraAccount, "Fedora-Cloud-Base-AmazonEC2.aarch64-45-20261229.0", "ami-newest-45", "2026-12-29T07:00:00.000Z"},
@@ -190,94 +184,146 @@ replace second-library => ../second-library
 			{name: "second-other-stack", statuses: []string{"CREATE_COMPLETE"}},
 		},
 	}
-	return region, aws.Client{Region: "us-east-2", Credentials: aws.Credentials{AccessKeyID: "id", SecretAccessKey: "secret"}, HTTPClient: &http.Client{Transport: region}}
+	return region, aws.Client{Region: "us-east-2", Credentials: aws.Credentials{AccessKeyID: "id", SecretAccessKey: "secret"}, HTTPClient: &http.Client{Transport: region}},
+		stacksConfiguration{FedoraRelease: "45", GitHubRepositories: map[string]string{"server": "owner/server", "first-library": "owner/first", "second-library": "owner/second"}}
 }
 
-func TestStoreTokenWritesTheRepositorysParameterOnlyForAnotherToken(t *testing.T) {
-	region, client := newFakeRegion()
+func TestStoreTokensAsksAboutEachRepositoryAndWritesOnlyAChosenRepositorysOtherToken(t *testing.T) {
+	region, client, _ := newFakeRegion()
 	for _, step := range []struct {
-		token   string
-		written bool
-	}{{"first-token", true}, {"first-token", false}, {"second-token", true}} {
+		tokens  map[string]string
+		held    map[string]string
+		writes  int
+		failure string
+	}{
+		{map[string]string{"first": "first-token", "third": "third-token"}, map[string]string{"/signed-go-build/first/github-token": "first-token", "/signed-go-build/third/github-token": "third-token"}, 2, ""},
+		{map[string]string{"first": "first-token", "third": "third-token"}, map[string]string{"/signed-go-build/first/github-token": "first-token", "/signed-go-build/third/github-token": "third-token"}, 0, ""},
+		{map[string]string{"second": "second-token", "third": "another-token"}, map[string]string{"/signed-go-build/first/github-token": "first-token", "/signed-go-build/second/github-token": "second-token", "/signed-go-build/third/github-token": "another-token"}, 2, ""},
+		{map[string]string{"first": "newer-token", "second": ""}, map[string]string{"/signed-go-build/first/github-token": "newer-token", "/signed-go-build/second/github-token": "second-token", "/signed-go-build/third/github-token": "another-token"}, 1, "The token of second must hold at least one character."},
+	} {
+		var asked, read []string
 		writes := len(region.writes)
-		written, err := storeToken(client, "server", step.token)
-		if err != nil || written != step.written || (len(region.writes) > writes) != step.written {
-			t.Fatalf("storeToken with %s returned %v and %v after %d writes, and the test expected %v.", step.token, written, err, len(region.writes)-writes, step.written)
+		err := storeTokens(client, []string{"first", "second", "third"}, func(repository string) (bool, error) {
+			asked = append(asked, repository)
+			_, chosen := step.tokens[repository]
+			return chosen, nil
+		}, func(repository string) (string, error) {
+			read = append(read, repository)
+			return step.tokens[repository], nil
+		})
+		if (err == nil) != (step.failure == "") || (err != nil && err.Error() != step.failure) {
+			t.Fatalf("storeTokens with %v returned %v, and the test expected the failure %q.", step.tokens, err, step.failure)
 		}
-		if held := region.Parameters["/signed-go-build/server/github-token"]; held != step.token {
-			t.Fatalf("Parameter Store holds %q after storeToken with %s.", held, step.token)
+		// A run that stops at a token asks about the repositories up to that one alone.
+		expectedAsked := []string{"first", "second", "third"}
+		if step.failure != "" {
+			expectedAsked = []string{"first", "second"}
+		}
+		if !slices.Equal(asked, expectedAsked) || !slices.Equal(read, slices.Sorted(maps.Keys(step.tokens))) {
+			t.Fatalf("storeTokens with %v asked about %v and read the tokens of %v.", step.tokens, asked, read)
+		}
+		if !maps.Equal(region.Parameters, step.held) || len(region.writes)-writes != step.writes {
+			t.Fatalf("After storeTokens with %v and %d writes, Parameter Store holds %v, and the test expected %d writes and %v.", step.tokens, len(region.writes)-writes, region.Parameters, step.writes, step.held)
 		}
 	}
 }
 
-func TestDeployStackCreatesTheStackAndUpdatesItOnlyWhenItDiffers(t *testing.T) {
-	region, client := newFakeRegion()
+func TestDeployStacksCreatesEachStackAfterItsModulesAndUpdatesOnlyAStackThatDiffers(t *testing.T) {
+	region, client, held := newFakeRegion()
 	pauses := 0
-	deploy := func() (string, error) {
-		return deployStack(client, "server", "owner/server", "45", func() { pauses++ })
-	}
 	committed, err := os.ReadFile("infrastructure.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	expected := map[string]string{
-		"Repository": "server", "GitHubRepository": "owner/server", "GitHubTokenParameter": "/signed-go-build/server/github-token",
-		"SignedGoBuildRepository": "signed-go-build", "GoCIChecksRepository": "Go-CI-checks",
-		"ModuleRepositories": "first-library,second-library", "VpcId": "vpc-default", "ImageId": "ami-newest-45",
+	image := "ami-newest-45"
+	stackOf := func(repository string) *fakeStack {
+		return region.stacks[slices.IndexFunc(region.stacks, func(s *fakeStack) bool { return s.name == "signed-go-build-"+repository })]
 	}
-	expectStack := func(step string, writes ...string) {
+	expect := func(step string, writes ...string) {
 		t.Helper()
-		if !slices.Equal(region.writes, writes) {
-			t.Fatalf("After %s the region received the writes %v, and the test expected %v.", step, region.writes, writes)
+		sent := len(region.writes)
+		if err := deployStacks(client, held, func() { pauses++ }); err != nil {
+			t.Fatalf("%s returned %v.", step, err)
 		}
-		deployed := region.stacks[len(region.stacks)-1]
-		if deployed.name != "signed-go-build-server" || deployed.template != string(committed) || !maps.Equal(deployed.parameters, expected) || !slices.Equal(deployed.capabilities, []string{"CAPABILITY_IAM"}) {
-			t.Fatalf("After %s the stack %s has the parameters %v and the capabilities %v, with a template of %d bytes.", step, deployed.name, deployed.parameters, deployed.capabilities, len(deployed.template))
+		if !slices.Equal(region.writes[sent:], writes) {
+			t.Fatalf("%s sent the writes %v, and the test expected %v.", step, region.writes[sent:], writes)
+		}
+		for repository, expected := range map[string][2]string{"server": {"owner/server", "first-library,second-library"}, "first-library": {"owner/first", "second-library"}, "second-library": {"owner/second", ""}} {
+			parameters := map[string]string{
+				"Repository": repository, "GitHubRepository": expected[0], "GitHubTokenParameter": "/signed-go-build/" + repository + "/github-token",
+				"SignedGoBuildRepository": "signed-go-build", "GoCIChecksRepository": "Go-CI-checks",
+				"ModuleRepositories": expected[1], "VpcId": "vpc-default", "ImageId": image,
+			}
+			if deployed := stackOf(repository); deployed.template != string(committed) || !maps.Equal(deployed.parameters, parameters) || !slices.Equal(deployed.capabilities, []string{"CAPABILITY_IAM"}) {
+				t.Fatalf("After %s the stack %s has the parameters %v and the capabilities %v, with a template of %d bytes.", step, deployed.name, deployed.parameters, deployed.capabilities, len(deployed.template))
+			}
 		}
 	}
 
 	region.operationStatuses = []string{"CREATE_IN_PROGRESS", "CREATE_IN_PROGRESS", "CREATE_COMPLETE"}
-	if result, err := deploy(); err != nil || !strings.Contains(result, "CreateStack") || pauses != 2 {
-		t.Fatalf("The first deploy returned %q and %v after %d pauses.", result, err, pauses)
+	expect("The first deploy", "CreateStack signed-go-build-second-library", "CreateStack signed-go-build-first-library", "CreateStack signed-go-build-server")
+	if pauses != 6 {
+		t.Fatalf("The first deploy paused %d times for three stacks that were in progress at two answers each.", pauses)
 	}
-	expectStack("the first deploy", "CreateStack")
-
-	if result, err := deploy(); err != nil || !strings.Contains(result, "stays as it is") {
-		t.Fatalf("A deploy of an unchanged stack returned %q and %v.", result, err)
-	}
-	expectStack("a deploy of an unchanged stack", "CreateStack")
+	expect("A deploy of unchanged stacks")
 
 	region.images = append(region.images, fakeImage{fedoraAccount, "Fedora-Cloud-Base-AmazonEC2.aarch64-45-20261230.0", "ami-released-later", "2026-12-30T07:00:00.000Z"})
-	expected["ImageId"] = "ami-released-later"
+	image = "ami-released-later"
 	region.operationStatuses = []string{"UPDATE_IN_PROGRESS", "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS", "UPDATE_COMPLETE"}
-	if result, err := deploy(); err != nil || !strings.Contains(result, "UpdateStack") || pauses != 4 {
-		t.Fatalf("A deploy after a newer AMI returned %q and %v after %d pauses.", result, err, pauses)
-	}
-	expectStack("a deploy after a newer AMI", "CreateStack", "UpdateStack")
+	expect("A deploy after a newer AMI", "UpdateStack signed-go-build-second-library", "UpdateStack signed-go-build-first-library", "UpdateStack signed-go-build-server")
 
-	region.stacks[len(region.stacks)-1].template = "An earlier template"
-	if result, err := deploy(); err != nil || !strings.Contains(result, "UpdateStack") {
-		t.Fatalf("A deploy over another template returned %q and %v.", result, err)
-	}
-	expectStack("a deploy over another template", "CreateStack", "UpdateStack", "UpdateStack")
+	stackOf("first-library").template = "An earlier template"
+	expect("A deploy over another template of one stack", "UpdateStack signed-go-build-first-library")
 
-	region.stacks[len(region.stacks)-1].parameters["GitHubRepository"] = "owner/another"
+	stackOf("first-library").parameters["GitHubRepository"] = "owner/another"
 	region.operationStatuses = []string{"UPDATE_IN_PROGRESS", "UPDATE_ROLLBACK_COMPLETE"}
-	if result, err := deploy(); err == nil || !strings.Contains(err.Error(), "UPDATE_ROLLBACK_COMPLETE") {
-		t.Fatalf("A deploy that CloudFormation rolled back returned %q and %v.", result, err)
+	sent := len(region.writes)
+	if err := deployStacks(client, held, func() {}); err == nil || !strings.Contains(err.Error(), "UPDATE_ROLLBACK_COMPLETE") || !slices.Equal(region.writes[sent:], []string{"UpdateStack signed-go-build-first-library"}) {
+		t.Fatalf("A deploy that CloudFormation rolled back returned %v after the writes %v.", err, region.writes[sent:])
 	}
 }
 
-func TestDeployStackStopsWithoutADefaultVPCOrAnAMIOfTheRelease(t *testing.T) {
-	region, client := newFakeRegion()
-	if result, err := deployStack(client, "server", "owner/server", "44", func() {}); err == nil || !strings.Contains(err.Error(), "Fedora Cloud 44") {
-		t.Fatalf("A deploy for a release without an AMI returned %q and %v.", result, err)
+func TestDeployStacksStopsBeforeItsFirstWrite(t *testing.T) {
+	for _, stop := range []struct {
+		name    string
+		change  func(*fakeRegion, *stacksConfiguration)
+		failure string
+	}{
+		{"a release without an AMI", func(_ *fakeRegion, held *stacksConfiguration) { held.FedoraRelease = "44" }, "Fedora Cloud 44"},
+		{"a region without a default VPC", func(region *fakeRegion, _ *stacksConfiguration) { region.defaultVPCs = nil }, "default VPC"},
+		{"a module that stacks.json leaves out", func(_ *fakeRegion, held *stacksConfiguration) { delete(held.GitHubRepositories, "second-library") }, "stacks.json must name second-library"},
+		{"modules that replace each other", func(region *fakeRegion, _ *stacksConfiguration) {
+			region.Files["second-library/go.mod"] = goMod("first-library")
+		}, "in a circle"},
+	} {
+		region, client, held := newFakeRegion()
+		stop.change(region, &held)
+		if err := deployStacks(client, held, func() {}); err == nil || !strings.Contains(err.Error(), stop.failure) || len(region.writes) != 0 {
+			t.Fatalf("A deploy with %s returned %v after the writes %v.", stop.name, err, region.writes)
+		}
 	}
-	region.defaultVPCs = nil
-	if result, err := deployStack(client, "server", "owner/server", "45", func() {}); err == nil || !strings.Contains(err.Error(), "default VPC") {
-		t.Fatalf("A deploy without a default VPC returned %q and %v.", result, err)
+}
+
+func TestReadStacksConfigurationTakesTheCommittedFileAndRefusesAnotherForm(t *testing.T) {
+	committed, err := os.ReadFile("stacks.json")
+	if err != nil {
+		t.Fatal(err)
 	}
-	if len(region.writes) != 0 {
-		t.Fatalf("The stopped deploys sent the writes %v.", region.writes)
+	if held, err := readStacksConfiguration(committed); err != nil || len(held.GitHubRepositories) == 0 {
+		t.Fatalf("readStacksConfiguration returned %v and %v for the committed stacks.json.", held, err)
+	}
+	held, err := readStacksConfiguration([]byte(`{"fedora_release": "45", "github_repositories": {"server": "owner/server"}}`))
+	if err != nil || held.FedoraRelease != "45" || !maps.Equal(held.GitHubRepositories, map[string]string{"server": "owner/server"}) {
+		t.Fatalf("readStacksConfiguration returned %v and %v for a file of one repository.", held, err)
+	}
+	for _, refused := range []string{
+		`{"fedora_release": "45", "github_repositories": {"server": "owner/server"}, "region": "us-east-2"}`,
+		`{"fedora_release": "*", "github_repositories": {"server": "owner/server"}}`,
+		`{"fedora_release": "45", "github_repositories": {"server/..": "owner/server"}}`,
+		`{"fedora_release": "45", "github_repositories": {"server": "server"}}`,
+	} {
+		if held, err := readStacksConfiguration([]byte(refused)); err == nil {
+			t.Fatalf("readStacksConfiguration returned %v for %s.", held, refused)
+		}
 	}
 }
