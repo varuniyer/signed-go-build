@@ -12,12 +12,13 @@ import (
 )
 
 // An Account answers KMS with one key, S3 with the objects it holds under their paths, CodeCommit with the head of
-// each repository's main branch, and Parameter Store with the parameters it holds. It is the transport of a test's
-// HTTP client.
+// each repository's main branch and with the files of that branch under REPOSITORY/PATH, and Parameter Store with
+// the parameters it holds. It is the transport of a test's HTTP client.
 type Account struct {
 	Key        *ecdsa.PrivateKey
 	Objects    map[string][]byte
 	Heads      map[string]string
+	Files      map[string][]byte
 	Parameters map[string]string
 }
 
@@ -67,6 +68,23 @@ func (f *Account) RoundTrip(request *http.Request) (*http.Response, error) {
 			return nil, err
 		}
 		return answer(http.StatusOK, content)
+	case "CodeCommit_20150413.GetFile":
+		var fileRequest struct{ RepositoryName, FilePath string }
+		if err := json.Unmarshal(body, &fileRequest); err != nil {
+			return nil, err
+		}
+		content, err := json.Marshal(map[string][]byte{"fileContent": f.Files[fileRequest.RepositoryName+"/"+fileRequest.FilePath]})
+		if err != nil {
+			return nil, err
+		}
+		return answer(http.StatusOK, content)
+	case "AmazonSSM.PutParameter":
+		var parameter struct{ Name, Value string }
+		if err := json.Unmarshal(body, &parameter); err != nil {
+			return nil, err
+		}
+		f.Parameters[parameter.Name] = parameter.Value
+		return answer(http.StatusOK, []byte("{}"))
 	case "AmazonSSM.GetParameters":
 		var parametersRequest struct{ Names []string }
 		if err := json.Unmarshal(body, &parametersRequest); err != nil {

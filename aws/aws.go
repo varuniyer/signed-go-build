@@ -140,15 +140,15 @@ func (c Client) Call(service, target string, request, reply any) error {
 	return json.NewDecoder(response.Body).Decode(reply)
 }
 
-// CallEC2 sends an action of EC2's Query protocol at version 2016-11-15, with its parameters as names and values
+// CallQuery sends an action of a service's Query protocol at the version, with its parameters as names and values
 // in turn. reply takes the XML of the answer, and a nil reply leaves the answer unread.
-func (c Client) CallEC2(action string, reply any, parameters ...string) error {
-	form := url.Values{"Action": {action}, "Version": {"2016-11-15"}}
+func (c Client) CallQuery(service, version, action string, reply any, parameters ...string) error {
+	form := url.Values{"Action": {action}, "Version": {version}}
 	for i := 0; i < len(parameters); i += 2 {
 		form.Set(parameters[i], parameters[i+1])
 	}
 	body := []byte(form.Encode())
-	response, err := c.send("ec2", "POST", c.host("ec2"), "/", map[string]string{"content-type": "application/x-www-form-urlencoded"},
+	response, err := c.send(service, "POST", c.host(service), "/", map[string]string{"content-type": "application/x-www-form-urlencoded"},
 		digest.Of(body), bytes.NewReader(body), int64(len(body)))
 	if err != nil {
 		return err
@@ -161,6 +161,11 @@ func (c Client) CallEC2(action string, reply any, parameters ...string) error {
 		return nil
 	}
 	return xml.NewDecoder(response.Body).Decode(reply)
+}
+
+// CallEC2 sends an action of EC2 at version 2016-11-15, as CallQuery sends it.
+func (c Client) CallEC2(action string, reply any, parameters ...string) error {
+	return c.CallQuery("ec2", "2016-11-15", action, reply, parameters...)
 }
 
 // The object methods take keys of letters, digits, ".", "_", "-", and "/", which a path holds as they are.
