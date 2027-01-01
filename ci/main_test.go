@@ -2,6 +2,14 @@ package main
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
 	"encoding/xml"
 	"io"
 	"maps"
@@ -16,6 +24,9 @@ import (
 
 	"signed-go-build/aws"
 	"signed-go-build/aws/awsfake"
+	"signed-go-build/githubrelease"
+
+	"github.com/tink-crypto/tink-go/v2/kwp/subtle"
 )
 
 type fakeImage struct{ owner, name, id, creationDate string }
@@ -41,10 +52,7 @@ type fakeRegion struct {
 }
 
 func (f *fakeRegion) RoundTrip(request *http.Request) (*http.Response, error) {
-	if target := request.Header.Get("x-amz-target"); target != "" {
-		if target == "AmazonSSM.PutParameter" {
-			f.writes = append(f.writes, target)
-		}
+	if request.Header.Get("x-amz-target") != "" {
 		return f.Account.RoundTrip(request)
 	}
 	body, err := io.ReadAll(request.Body)
@@ -166,7 +174,7 @@ func goMod(modules ...string) []byte {
 
 func newFakeRegion() (*fakeRegion, aws.Client, stacksConfiguration) {
 	region := &fakeRegion{
-		Account: &awsfake.Account{Parameters: map[string]string{}, Files: map[string][]byte{
+		Account: &awsfake.Account{Files: map[string][]byte{
 			"server/go.mod":         goMod("first-library", "second-library"),
 			"first-library/go.mod":  goMod("second-library"),
 			"second-library/go.mod": goMod(),
@@ -188,43 +196,167 @@ func newFakeRegion() (*fakeRegion, aws.Client, stacksConfiguration) {
 		stacksConfiguration{FedoraRelease: "45", GitHubRepositories: map[string]string{"server": "owner/server", "first-library": "owner/first", "second-library": "owner/second"}}
 }
 
-func TestStoreTokensAsksAboutEachRepositoryAndWritesOnlyAChosenRepositorysOtherToken(t *testing.T) {
-	region, client, _ := newFakeRegion()
+// A fakeKeyStore answers KMS, and it answers GitHub for an App whose installation holds owner/installed alone. Its keys
+// hold the private halves that the command imported. An import fails while refuses is set.
+type fakeKeyStore struct {
+	*awsfake.Account
+	wrapping *rsa.PrivateKey
+	keys     map[string]*rsa.PrivateKey
+	aliases  [][2]string
+	refuses  bool
+	writes   []string
+}
+
+func (f *fakeKeyStore) RoundTrip(request *http.Request) (*http.Response, error) {
+	answer := func(status int, content any) (*http.Response, error) {
+		encoded, err := json.Marshal(content)
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(bytes.NewReader(encoded))}, err
+	}
+	if request.URL.Host == "api.github.com" {
+		parts := strings.Split(strings.TrimPrefix(request.Header.Get("Authorization"), "Bearer "), ".")
+		signature, err := base64.RawURLEncoding.DecodeString(parts[len(parts)-1])
+		if err != nil {
+			return nil, err
+		}
+		digest := sha256.Sum256([]byte(strings.Join(parts[:len(parts)-1], ".")))
+		if err := rsa.VerifyPKCS1v15(&f.keys[f.target()].PublicKey, crypto.SHA256, digest[:], signature); err != nil {
+			return answer(http.StatusUnauthorized, "")
+		}
+		switch request.URL.Path {
+		case "/repos/owner/installed/installation":
+			return answer(http.StatusOK, map[string]int{"id": 7})
+		case "/app/installations/7/access_tokens":
+			return answer(http.StatusCreated, map[string]string{"token": "token"})
+		}
+		return answer(http.StatusNotFound, "")
+	}
+	action, ok := strings.CutPrefix(request.Header.Get("x-amz-target"), "TrentService.")
+	if !ok {
+		if action == "AmazonSSM.PutParameter" {
+			f.writes = append(f.writes, action)
+		}
+		return f.Account.RoundTrip(request)
+	}
+	var asked struct {
+		KeyId, KeySpec, Origin, AliasName, TargetKeyId, Marker string
+		EncryptedKeyMaterial, Message                          []byte
+	}
+	if err := json.NewDecoder(request.Body).Decode(&asked); err != nil {
+		return nil, err
+	}
+	empty := &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}
+	switch action {
+	case "ListAliases":
+		// Each page holds one alias, so a caller finds an alias only when it reads every page.
+		page, _ := strconv.Atoi(asked.Marker)
+		reply := map[string]any{"Aliases": []map[string]string{}, "Truncated": page+1 < len(f.aliases), "NextMarker": strconv.Itoa(page + 1)}
+		if page < len(f.aliases) {
+			reply["Aliases"] = []map[string]string{{"AliasName": f.aliases[page][0], "TargetKeyId": f.aliases[page][1]}}
+		}
+		return answer(http.StatusOK, reply)
+	case "GetPublicKey":
+		public, err := x509.MarshalPKIXPublicKey(&f.keys[asked.KeyId].PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		return answer(http.StatusOK, map[string][]byte{"PublicKey": public})
+	case "Sign":
+		digest := sha256.Sum256(asked.Message)
+		signature, err := rsa.SignPKCS1v15(nil, f.keys[f.target()], crypto.SHA256, digest[:])
+		if err != nil {
+			return nil, err
+		}
+		return answer(http.StatusOK, map[string][]byte{"Signature": signature})
+	case "GetParametersForImport":
+		public, err := x509.MarshalPKIXPublicKey(&f.wrapping.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		return answer(http.StatusOK, map[string][]byte{"PublicKey": public, "ImportToken": []byte("import")})
+	case "CreateKey":
+		id := "key-" + strconv.Itoa(len(f.keys)+1)
+		f.keys[id], f.writes = nil, append(f.writes, action+" "+asked.KeySpec+" "+asked.Origin)
+		return answer(http.StatusOK, map[string]any{"KeyMetadata": map[string]string{"KeyId": id}})
+	case "ImportKeyMaterial":
+		if f.refuses {
+			return answer(http.StatusBadRequest, "refused")
+		}
+		aesKey, err := rsa.DecryptOAEP(sha256.New(), nil, f.wrapping, asked.EncryptedKeyMaterial[:f.wrapping.Size()], nil)
+		if err != nil {
+			return nil, err
+		}
+		wrapper, err := subtle.NewKWP(aesKey)
+		if err != nil {
+			return nil, err
+		}
+		content, err := wrapper.Unwrap(asked.EncryptedKeyMaterial[f.wrapping.Size():])
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := x509.ParsePKCS8PrivateKey(content)
+		if err != nil {
+			return nil, err
+		}
+		f.keys[asked.KeyId] = parsed.(*rsa.PrivateKey)
+		f.writes = append(f.writes, action+" "+asked.KeyId)
+		return empty, nil
+	case "CreateAlias":
+		f.aliases = append(f.aliases, [2]string{asked.AliasName, asked.TargetKeyId})
+	case "UpdateAlias":
+		f.aliases[len(f.aliases)-1][1] = asked.TargetKeyId
+	case "ScheduleKeyDeletion":
+		f.writes = append(f.writes, action+" "+asked.KeyId)
+		return answer(http.StatusOK, struct{}{})
+	}
+	f.writes = append(f.writes, action+" "+asked.TargetKeyId)
+	return empty, nil
+}
+
+// target returns the key that the App's alias names.
+func (f *fakeKeyStore) target() string {
+	return f.aliases[slices.IndexFunc(f.aliases, func(alias [2]string) bool { return alias[0] == githubrelease.AppKeyAlias })][1]
+}
+
+func TestStoreAppImportsEachKeyOnceAndDeletesTheKeyThatItReplaces(t *testing.T) {
+	generate := func(bits int) (*rsa.PrivateKey, []byte) {
+		key, err := rsa.GenerateKey(rand.Reader, bits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	}
+	wrapping, _ := generate(4096)
+	first, firstFile := generate(2048)
+	second, secondFile := generate(2048)
+	store := &fakeKeyStore{Account: &awsfake.Account{Parameters: map[string]string{}}, wrapping: wrapping, keys: map[string]*rsa.PrivateKey{}, aliases: [][2]string{{"alias/another", "key-of-another"}}}
 	for _, step := range []struct {
-		tokens  map[string]string
-		held    map[string]string
-		writes  int
-		failure string
+		name, clientID string
+		file           []byte
+		refuses, fails bool
+		holds          *rsa.PrivateKey
+		writes         []string
 	}{
-		{map[string]string{"first": "first-token", "third": "third-token"}, map[string]string{"/signed-go-build/first/github-token": "first-token", "/signed-go-build/third/github-token": "third-token"}, 2, ""},
-		{map[string]string{"first": "first-token", "third": "third-token"}, map[string]string{"/signed-go-build/first/github-token": "first-token", "/signed-go-build/third/github-token": "third-token"}, 0, ""},
-		{map[string]string{"second": "second-token", "third": "another-token"}, map[string]string{"/signed-go-build/first/github-token": "first-token", "/signed-go-build/second/github-token": "second-token", "/signed-go-build/third/github-token": "another-token"}, 2, ""},
-		{map[string]string{"first": "newer-token", "second": ""}, map[string]string{"/signed-go-build/first/github-token": "newer-token", "/signed-go-build/second/github-token": "second-token", "/signed-go-build/third/github-token": "another-token"}, 1, "The token of second must hold at least one character."},
+		{"a file without a key", "client", []byte("text"), false, true, nil, nil},
+		{"a refused import", "client", firstFile, true, true, nil, []string{"CreateKey RSA_2048 EXTERNAL", "ScheduleKeyDeletion key-1"}},
+		{"the first key", "client", firstFile, false, false, first, []string{"CreateKey RSA_2048 EXTERNAL", "ImportKeyMaterial key-2", "CreateAlias key-2", "AmazonSSM.PutParameter"}},
+		{"the same key again", "client", firstFile, false, false, first, nil},
+		{"another client ID", "other", firstFile, false, false, first, []string{"AmazonSSM.PutParameter"}},
+		{"a refused second key", "other", secondFile, true, true, first, []string{"CreateKey RSA_2048 EXTERNAL", "ScheduleKeyDeletion key-3"}},
+		{"a second key", "other", secondFile, false, false, second, []string{"CreateKey RSA_2048 EXTERNAL", "ImportKeyMaterial key-4", "UpdateAlias key-4", "ScheduleKeyDeletion key-2"}},
 	} {
-		var asked, read []string
-		writes := len(region.writes)
-		err := storeTokens(client, []string{"first", "second", "third"}, func(repository string) (bool, error) {
-			asked = append(asked, repository)
-			_, chosen := step.tokens[repository]
-			return chosen, nil
-		}, func(repository string) (string, error) {
-			read = append(read, repository)
-			return step.tokens[repository], nil
-		})
-		if (err == nil) != (step.failure == "") || (err != nil && err.Error() != step.failure) {
-			t.Fatalf("storeTokens with %v returned %v, and the test expected the failure %q.", step.tokens, err, step.failure)
+		store.writes, store.refuses = nil, step.refuses
+		if err := storeApp(aws.Client{Region: "r", HTTPClient: &http.Client{Transport: store}}, []string{"owner/installed", "owner/other"}, step.clientID, step.file); (err != nil) != step.fails {
+			t.Fatalf("storeApp with %s returned %v.", step.name, err)
 		}
-		// A run that stops at a token asks about the repositories up to that one alone.
-		expectedAsked := []string{"first", "second", "third"}
-		if step.failure != "" {
-			expectedAsked = []string{"first", "second"}
+		if !slices.Equal(store.writes, step.writes) {
+			t.Fatalf("storeApp with %s sent the writes %q, and the test expected %q.", step.name, store.writes, step.writes)
 		}
-		if !slices.Equal(asked, expectedAsked) || !slices.Equal(read, slices.Sorted(maps.Keys(step.tokens))) {
-			t.Fatalf("storeTokens with %v asked about %v and read the tokens of %v.", step.tokens, asked, read)
+		if step.holds != nil && !store.keys[store.target()].Equal(step.holds) {
+			t.Fatalf("After %s the alias names another key.", step.name)
 		}
-		if !maps.Equal(region.Parameters, step.held) || len(region.writes)-writes != step.writes {
-			t.Fatalf("After storeTokens with %v and %d writes, Parameter Store holds %v, and the test expected %d writes and %v.", step.tokens, len(region.writes)-writes, region.Parameters, step.writes, step.held)
-		}
+	}
+	if store.Parameters[githubrelease.AppClientIDParameter] != "other" {
+		t.Errorf("Parameter Store holds %v.", store.Parameters)
 	}
 }
 
@@ -250,7 +382,7 @@ func TestDeployStacksCreatesEachStackAfterItsModulesAndUpdatesOnlyAStackThatDiff
 		}
 		for repository, expected := range map[string][2]string{"server": {"owner/server", "first-library,second-library"}, "first-library": {"owner/first", "second-library"}, "second-library": {"owner/second", ""}} {
 			parameters := map[string]string{
-				"Repository": repository, "GitHubRepository": expected[0], "GitHubTokenParameter": "/signed-go-build/" + repository + "/github-token",
+				"Repository": repository, "GitHubRepository": expected[0],
 				"SignedGoBuildRepository": "signed-go-build", "GoCIChecksRepository": "Go-CI-checks",
 				"ModuleRepositories": expected[1], "VpcId": "vpc-default", "ImageId": image,
 			}

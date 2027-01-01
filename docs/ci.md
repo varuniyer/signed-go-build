@@ -2,11 +2,11 @@
 
 `ci/infrastructure.yaml` is a CloudFormation stack for one CodeCommit repository. A push to its `main` branch, a push to the `main` branch of the repository of one of its library modules, or the daily schedule starts a build instance and a test instance, which run `signed-go-build ci`.
 
-Each instance stops early while the signed build is up to date, which means it holds the head commit, the newest Go, and the current `signed-go-build`. Otherwise the test instance clones `main` of the Go-CI-checks package beside the repository, where the check command imports it from, builds the repository's `./check`, runs the program, and records a result in the stack's bucket. The test role's one KMS permission is `kms:GetPublicKey`, on the stack's key and on each module's.
+Each instance stops early while the signed build is up to date, which means it holds the head commit, the newest Go, and the current `signed-go-build`. Otherwise the test instance clones `main` of the Go-CI-checks package beside the repository, where the check command imports it from, builds the repository's `./check`, runs the program, and records a result in the stack's bucket. The test role's one KMS permission is `kms:GetPublicKey`, on the stack's key and on each module's. The build role alone signs the GitHub App's requests.
 
 The build instance compiles the program at the repository's root and the programs of its `init/` module into one `REPOSITORY-linux-arm64.tar.gz`. After a passed result, it publishes the archive as a signed build under the stack's own KMS key (see [Signed builds](signed-builds.md)). It then creates a GitHub release with the archive and its `SHA256SUMS` (see [GitHub releases](github-releases.md)). Each job's last log is at `logs/` in the bucket.
 
-A build instance that holds the GitHub token records its result as the status `CI` of the commit at GitHub, which shows it beside the commit. The state is `success` once the build and the release are published, `failure` when the check failed, and `error` when the job stopped for another reason. A job that stops before it reads the token, or on an instance that ends first, records nothing.
+While the GitHub App is installed on the repository, the build instance records its result as the status `CI` of the commit at GitHub, which shows it beside the commit. The state is `success` once the build and the release are published, `failure` when the check failed, and `error` when the job stopped for another reason. A job that stops before it finds that the signed build is out of date, or on an instance that ends first, records nothing.
 
 For a repository that holds library packages alone, the build instance publishes `REPOSITORY-source.tar.gz` instead, which holds the files of the head commit under the repository's name.
 
@@ -26,17 +26,22 @@ You need the CodeCommit repositories `signed-go-build` and the one to build, eac
 
 You also need the AWS CLI with a sign-in that can create IAM roles, because both commands below take its credentials. They work in the region of its configuration.
 
-The commands take checkouts of [PBKDF2-passwords](https://github.com/varuniyer/PBKDF2-passwords) and [TOML-to-JSON](https://github.com/varuniyer/TOML-to-JSON) beside this repository's. They import the first for their prompt and the second to read their configuration.
+The commands read their configuration with [TOML-to-JSON](https://github.com/varuniyer/TOML-to-JSON), whose checkout stands beside this repository's.
 
 `ci/stacks.toml` names the repositories that have a CI stack. Its `github_repositories` gives each CodeCommit repository's GitHub repository as OWNER/REPO, and its `fedora_release` the Fedora Cloud release of the instances' AMI. Edit it for your repositories.
 
-1. For each repository, create a fine-grained GitHub token whose only access is that repository, with the repository permissions Contents and Commit statuses, each with write access. Store the tokens:
+1. Register a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/about-creating-github-apps), which publishes the releases and records the statuses. This address fills in a private App with write access to Contents and Commit statuses, once you put your GitHub name in place of each `OWNER`:
    ```
-   go -C ci run . set-github-tokens
+   https://github.com/settings/apps/new?name=OWNER-signed-go-build&url=https://github.com/OWNER&public=false&webhook_active=false&contents=write&statuses=write
    ```
-   The command asks about each repository of `stacks.toml` in turn. Answer `y` to type that repository's token, which the command reads at the terminal with the echo off, or `n` to pass over the repository. It stores each token as the SecureString `/signed-go-build/REPOSITORY/github-token`, which that stack's build role alone reads. A rerun with the same token writes nothing. Without the token, a run publishes the signed build alone.
-2. Deploy the stacks:
+   On the App's page, generate a private key, which your browser downloads, and install the App on the repositories that take releases. To add a repository later, add it to the App's installation.
+2. Store the key, with the App's client ID from the same page and the absolute path of the downloaded file:
+   ```
+   go -C ci run . set-github-app CLIENT_ID PRIVATE_KEY_FILE
+   ```
+   The command imports the key into KMS as `alias/signed-go-build-github-app`, where it signs and stays unreadable, and records the client ID in Parameter Store as `/signed-go-build/github-app/client-id`. It then asks GitHub for a token for each repository of `stacks.toml`, and names each one that the installation leaves out. Delete the downloaded file afterward. A rerun with the same key and client ID writes nothing. A run with a new key moves the alias to it and schedules the earlier key's deletion, after which you delete the earlier key on the App's page.
+3. Deploy the stacks:
    ```
    go -C ci run . deploy-stacks
    ```
-   The command creates the stack `signed-go-build-REPOSITORY` of each repository, or updates it when its template or one of these parameters differs. It names the region's default VPC and the newest arm64 AMI of the Fedora Cloud release. It names the token's parameter. Its library modules are the `../MODULE` directories that the go.mod at the head of the repository's `main` replaces, and the GitHub repositories of `stacks.toml` that it requires. Go-CI-checks and signed-go-build stay out of them. Every other parameter takes the template's default at each create and update. A repository's instances wait for the first signed build of each of its modules. The command therefore deploys a module's stack before the stacks of the repositories that replace it. It stops when `stacks.toml` leaves a module out.
+   The command creates the stack `signed-go-build-REPOSITORY` of each repository, or updates it when its template or one of these parameters differs. It names the region's default VPC and the newest arm64 AMI of the Fedora Cloud release. Its library modules are the `../MODULE` directories that the go.mod at the head of the repository's `main` replaces, and the GitHub repositories of `stacks.toml` that it requires. Go-CI-checks and signed-go-build stay out of them. Every other parameter takes the template's default at each create and update. A repository's instances wait for the first signed build of each of its modules. The command therefore deploys a module's stack before the stacks of the repositories that replace it. It stops when `stacks.toml` leaves a module out.

@@ -1,31 +1,34 @@
 // Command ci holds the two commands that an operator runs for the CI stacks of the repositories in stacks.toml:
-// set-github-tokens stores the GitHub token of each repository that the operator chooses, and deploy-stacks creates
+// set-github-app stores the key of the GitHub App that publishes the releases, and deploy-stacks creates
 // or updates each repository's stack of infrastructure.yaml.
 package main
 
 import (
 	"bytes"
-	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/x509"
 	_ "embed"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"maps"
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
-	pbkdf2passwords "PBKDF2-passwords"
 	tomltojson "TOML-to-JSON"
 	"signed-go-build/aws"
+	"signed-go-build/githubrelease"
+
+	"github.com/tink-crypto/tink-go/v2/kwp/subtle"
 )
 
 //go:embed infrastructure.yaml
@@ -37,11 +40,6 @@ var stacksFile []byte
 type stacksConfiguration struct {
 	FedoraRelease      string            `json:"fedora_release"`
 	GitHubRepositories map[string]string `json:"github_repositories"`
-}
-
-// The names are sorted, because the order of a map changes from run to run.
-func (held stacksConfiguration) repositories() []string {
-	return slices.Sorted(maps.Keys(held.GitHubRepositories))
 }
 
 // A CodeCommit repository's name becomes part of a parameter's name and
@@ -80,40 +78,130 @@ const fedoraAccount = "125523088429"
 
 const cloudFormationVersion = "2010-05-15"
 
-func tokenParameter(repository string) string {
-	return "/signed-go-build/" + repository + "/github-token"
-}
-
-// storeTokens asks about each repository in turn. For each one that the operator chooses, it reads a GitHub token
-// and stores it as a SecureString, which it leaves alone while Parameter Store holds the same token.
-func storeTokens(client aws.Client, repositories []string, chooses func(repository string) (bool, error), readToken func(repository string) (string, error)) error {
-	for _, repository := range repositories {
-		chosen, err := chooses(repository)
+// storeApp imports the GitHub App's private key into KMS, unless the key's alias names that key already, and records
+// the App's client ID. It then takes a token for each GitHub repository, which shows that GitHub accepts the key.
+func storeApp(client aws.Client, githubRepositories []string, clientID string, privateKeyFile []byte) (failure error) {
+	block, _ := pem.Decode(privateKeyFile)
+	if block == nil {
+		return errors.New("The private key's file must hold the PEM block that GitHub generated.")
+	}
+	privateKey, err := x509.ParsePKCS1PrivateKey(block.Bytes)
+	if err != nil {
+		return err
+	}
+	kms := func(action string, request map[string]any, reply any) error {
+		return client.Call("kms", "TrentService."+action, request, reply)
+	}
+	var heldKey *string
+	for request := (map[string]any{}); heldKey == nil; {
+		var page struct {
+			Aliases    []struct{ AliasName, TargetKeyId string }
+			Truncated  bool
+			NextMarker string
+		}
+		if err := kms("ListAliases", request, &page); err != nil {
+			return err
+		}
+		for _, alias := range page.Aliases {
+			if alias.AliasName == githubrelease.AppKeyAlias {
+				heldKey = &alias.TargetKeyId
+			}
+		}
+		if !page.Truncated {
+			break
+		}
+		request["Marker"] = page.NextMarker
+	}
+	imported := false
+	if heldKey != nil {
+		var held struct{ PublicKey []byte }
+		if err := kms("GetPublicKey", map[string]any{"KeyId": *heldKey}, &held); err != nil {
+			return err
+		}
+		public, err := x509.ParsePKIXPublicKey(held.PublicKey)
 		if err != nil {
 			return err
 		}
-		if !chosen {
-			continue
+		imported = privateKey.PublicKey.Equal(public)
+	}
+	if imported {
+		log.Printf("KMS already holds this private key as %s.", githubrelease.AppKeyAlias)
+	} else {
+		var created struct{ KeyMetadata struct{ KeyId string } }
+		if err := kms("CreateKey", map[string]any{"KeySpec": fmt.Sprintf("RSA_%d", privateKey.N.BitLen()), "KeyUsage": "SIGN_VERIFY", "Origin": "EXTERNAL", "Description": "This key signs the GitHub App's requests for tokens."}, &created); err != nil {
+			return err
 		}
-		token, err := readToken(repository)
+		// The alias names the new key last, so until then a failure leaves the key without a use.
+		unusedKey := &created.KeyMetadata.KeyId
+		defer func() {
+			if unusedKey != nil {
+				failure = errors.Join(failure, kms("ScheduleKeyDeletion", map[string]any{"KeyId": *unusedKey, "PendingWindowInDays": 7}, nil))
+			}
+		}()
+		var parameters struct{ ImportToken, PublicKey []byte }
+		if err := kms("GetParametersForImport", map[string]any{"KeyId": *unusedKey, "WrappingAlgorithm": "RSA_AES_KEY_WRAP_SHA_256", "WrappingKeySpec": "RSA_4096"}, &parameters); err != nil {
+			return err
+		}
+		public, err := x509.ParsePKIXPublicKey(parameters.PublicKey)
 		if err != nil {
 			return err
 		}
-		if token == "" {
-			return fmt.Errorf("The token of %s must hold at least one character.", repository)
+		wrappingKey, ok := public.(*rsa.PublicKey)
+		if !ok {
+			return fmt.Errorf("KMS answered a wrapping key of the type %T.", public)
 		}
-		var held struct{ Parameters []struct{ Value string } }
-		if err := client.Call("ssm", "AmazonSSM.GetParameters", map[string]any{"Names": []string{tokenParameter(repository)}, "WithDecryption": true}, &held); err != nil {
+		content, err := x509.MarshalPKCS8PrivateKey(privateKey)
+		if err != nil {
 			return err
 		}
-		if len(held.Parameters) == 1 && held.Parameters[0].Value == token {
-			log.Printf("Parameter Store already holds this token as %s, so it stays as it is.", tokenParameter(repository))
-			continue
-		}
-		if err := client.Call("ssm", "AmazonSSM.PutParameter", map[string]any{"Name": tokenParameter(repository), "Value": token, "Type": "SecureString", "Overwrite": true}, nil); err != nil {
+		aesKey := make([]byte, 32)
+		rand.Read(aesKey)
+		wrapper, err := subtle.NewKWP(aesKey)
+		if err != nil {
 			return err
 		}
-		log.Printf("Parameter Store now holds the token as %s.", tokenParameter(repository))
+		wrappedContent, err := wrapper.Wrap(content)
+		if err != nil {
+			return err
+		}
+		// KMS takes the AES key under its wrapping key, and then the private key under the AES key.
+		// https://docs.aws.amazon.com/kms/latest/developerguide/importing-keys-encrypt-key-material.html
+		wrappedAESKey, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, wrappingKey, aesKey, nil)
+		if err != nil {
+			return err
+		}
+		if err := kms("ImportKeyMaterial", map[string]any{"KeyId": *unusedKey, "ImportToken": parameters.ImportToken, "EncryptedKeyMaterial": append(wrappedAESKey, wrappedContent...), "ExpirationModel": "KEY_MATERIAL_DOES_NOT_EXPIRE"}, nil); err != nil {
+			return err
+		}
+		action := "CreateAlias"
+		if heldKey != nil {
+			action = "UpdateAlias"
+		}
+		if err := kms(action, map[string]any{"AliasName": githubrelease.AppKeyAlias, "TargetKeyId": *unusedKey}, nil); err != nil {
+			return err
+		}
+		// The deferred call schedules the deletion of the key that the alias named before, if any.
+		unusedKey = heldKey
+		log.Printf("KMS now holds the private key as %s.", githubrelease.AppKeyAlias)
+	}
+	var held struct{ Parameters []struct{ Value string } }
+	if err := client.Call("ssm", "AmazonSSM.GetParameters", map[string]any{"Names": []string{githubrelease.AppClientIDParameter}}, &held); err != nil {
+		return err
+	}
+	if len(held.Parameters) == 0 || held.Parameters[0].Value != clientID {
+		if err := client.Call("ssm", "AmazonSSM.PutParameter", map[string]any{"Name": githubrelease.AppClientIDParameter, "Value": clientID, "Type": "String", "Overwrite": true}, nil); err != nil {
+			return err
+		}
+		log.Printf("Parameter Store now holds the client ID as %s.", githubrelease.AppClientIDParameter)
+	}
+	for _, repository := range githubRepositories {
+		_, ok, err := githubrelease.RepositoryToken(client, repository, "contents", "statuses")
+		if err != nil {
+			return fmt.Errorf("The key and the client ID are stored, and the request for a token for %s failed. AWS can take minutes to show a new alias everywhere, so run the command again: %w", repository, err)
+		}
+		if !ok {
+			log.Printf("The GitHub App is not installed on %s, so its builds publish no release.", repository)
+		}
 	}
 	return nil
 }
@@ -185,7 +273,7 @@ func libraryModules(goMod []byte, githubRepositories map[string]string) []string
 // deployStacks creates the CI stack of each repository, or updates it when its template or one of the parameters
 // that the command passes differs. docs/ci.md states the order of the stacks.
 func deployStacks(client aws.Client, held stacksConfiguration, pause func()) error {
-	repositories := held.repositories()
+	repositories := slices.Sorted(maps.Keys(held.GitHubRepositories))
 	modules := map[string][]string{}
 	for _, repository := range repositories {
 		var goMod struct {
@@ -239,7 +327,6 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 		parameters := [][2]string{
 			{"Repository", repository},
 			{"GitHubRepository", held.GitHubRepositories[repository]},
-			{"GitHubTokenParameter", tokenParameter(repository)},
 			{"SignedGoBuildRepository", signedGoBuildRepository},
 			{"GoCIChecksRepository", goCIChecksRepository},
 			{"ModuleRepositories", strings.Join(modules[repository], ",")},
@@ -295,8 +382,8 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 }
 
 func run(arguments []string) error {
-	if len(arguments) != 1 || (arguments[0] != "set-github-tokens" && arguments[0] != "deploy-stacks") {
-		return errors.New("Run the program as: go -C ci run . set-github-tokens, or as: go -C ci run . deploy-stacks")
+	if !(len(arguments) == 1 && arguments[0] == "deploy-stacks") && !(len(arguments) == 3 && arguments[0] == "set-github-app") {
+		return errors.New("Run the program as: go -C ci run . set-github-app CLIENT_ID PRIVATE_KEY_FILE, or as: go -C ci run . deploy-stacks")
 	}
 	held, err := readStacksConfiguration(stacksFile)
 	if err != nil {
@@ -324,40 +411,11 @@ func run(arguments []string) error {
 	if arguments[0] == "deploy-stacks" {
 		return deployStacks(client, held, func() { time.Sleep(5 * time.Second) })
 	}
-	return storeTokens(client, held.repositories(), func(repository string) (bool, error) {
-		for {
-			fmt.Fprintf(os.Stderr, "Store a GitHub token for %s? [y/n] ", repository)
-			// The answer is read a byte at a time, which leaves what follows its line to the token's read.
-			var answer []byte
-			for character := make([]byte, 1); ; answer = append(answer, character[0]) {
-				if _, err := os.Stdin.Read(character); err != nil {
-					return false, fmt.Errorf("Standard input ended before an answer for %s: %w", repository, err)
-				}
-				if character[0] == '\n' {
-					break
-				}
-			}
-			switch strings.TrimSpace(string(answer)) {
-			case "y":
-				return true, nil
-			case "n":
-				return false, nil
-			}
-		}
-	}, func(repository string) (string, error) {
-		// The signals end the read of a token alone, so Ctrl-C at a question ends the program as usual.
-		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-		defer stop()
-		token, err := pbkdf2passwords.ReadSecret(ctx, os.Stdin, "GitHub token of "+repository+": ")
-		switch {
-		case err == context.Canceled:
-			return "", fmt.Errorf("A signal ended the command before it read the token of %s.", repository)
-		// An end of the input leaves what was typed as the token.
-		case err == io.EOF:
-			return token, nil
-		}
-		return token, err
-	})
+	privateKeyFile, err := os.ReadFile(arguments[2])
+	if err != nil {
+		return err
+	}
+	return storeApp(client, slices.Sorted(maps.Values(held.GitHubRepositories)), arguments[1], privateKeyFile)
 }
 
 func main() {

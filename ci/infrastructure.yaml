@@ -18,10 +18,6 @@ Parameters:
     Type: CommaDelimitedList
     Default: ''
     Description: The CodeCommit repositories of the repository's library modules, or nothing for a repository without one.
-  GitHubTokenParameter:
-    Type: String
-    Description: The Parameter Store parameter of the repository's GitHub token, which the build role alone reads.
-    AllowedPattern: /.+
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: The default VPC, in which the launch templates start the instances.
@@ -152,7 +148,15 @@ Resources:
               - !Sub ${Bucket.Arn}/logs/build.log
           - Effect: Allow
             Action: ssm:GetParameters
-            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${GitHubTokenParameter}
+            Resource: !Sub arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/signed-go-build/github-app/client-id
+          # Under this grant the build instance takes a token of the GitHub App. githubrelease/app.go also
+          # states the key's alias and the client ID's parameter name.
+          - Effect: Allow
+            Action: kms:Sign
+            Resource: !Sub arn:aws:kms:${AWS::Region}:${AWS::AccountId}:key/*
+            Condition:
+              ForAnyValue:StringEquals:
+                kms:ResourceAliases: alias/signed-go-build-github-app
 
   TestRole:
     Type: AWS::IAM::Role
@@ -234,7 +238,6 @@ Resources:
               - !Sub
                 - arn:aws:codecommit:*:*:${Names}
                 - Names: !Join [',arn:aws:codecommit:*:*:', !Ref ModuleRepositories]
-          # The grant names the two parameters, because the module's GitHub token stands beside them.
           - Effect: Allow
             Action: ssm:GetParameters
             Resource: !Split
@@ -331,7 +334,7 @@ Resources:
                       ExecStart=git -c "credential.helper=!aws codecommit credential-helper" -c credential.UseHttpPath=true clone -q --branch main https://git-codecommit.${AWS::Region}.amazonaws.com/v1/repos/${Repository} /root/${Repository}
                       ExecStart=/bin/bash /root/signed-go-build/ci/install-go
                       ExecStart=/usr/local/go-bootstrap/go/bin/go -C /root/signed-go-build build -o /usr/local/bin/signed-go-build .
-                      ExecStart=/usr/local/bin/signed-go-build ci build -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -github ${GitHubRepository} -token-parameter ${GitHubTokenParameter}${ModuleFlags}
+                      ExecStart=/usr/local/bin/signed-go-build ci build -region ${AWS::Region} -bucket ${Bucket} -key ${SigningKeyAlias} -clone /root/${Repository} -github ${GitHubRepository}${ModuleFlags}
                       ExecStopPost=-echo The run ended with ${!SERVICE_RESULT}.
                       ExecStopPost=-aws s3 cp --quiet /var/log/ci.log s3://${Bucket}/logs/build.log
                       ExecStopPost=shutdown -h now

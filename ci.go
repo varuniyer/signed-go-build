@@ -247,9 +247,9 @@ func waitForResult(client aws.Client, bucket, prefix string, pause func()) error
 
 // runCI runs one job of a repository's CI on its own instance, from a clone of main whose directory has the
 // repository's name. The test job records a result, which the build job waits for. Both jobs take each -module, a
-// library module, from its signed build. A build job that holds a GitHub token records its result at GitHub.
+// library module, from its signed build. A build job records its result at GitHub while the App is installed there.
 func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
-	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR [-module M]..., with -github and -token-parameter for build"
+	const usage = "Run the program as: signed-go-build ci build|test -region R -bucket B -key K -clone DIR [-module M]..., with -github for build"
 	if len(arguments) == 0 || (arguments[0] != "build" && arguments[0] != "test") {
 		return errors.New(usage)
 	}
@@ -260,7 +260,6 @@ func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 	key := flags.String("key", "", "Name the KMS key alias of the repository.")
 	clone := flags.String("clone", "", "Name the clone of the repository.")
 	github := flags.String("github", "", "Name the GitHub repository as OWNER/REPO.")
-	tokenParameter := flags.String("token-parameter", "", "Name the Parameter Store parameter of the GitHub token.")
 	var modules []string
 	flags.Func("module", "Name a library module that the clone's go.mod requires, by its CodeCommit repository.", func(module string) error {
 		modules = append(modules, module)
@@ -269,8 +268,7 @@ func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 	if err := flags.Parse(arguments[1:]); err != nil {
 		return err
 	}
-	if *region == "" || *bucket == "" || *key == "" || *clone == "" ||
-		(job == "build" && (*github == "" || *tokenParameter == "")) {
+	if *region == "" || *bucket == "" || *key == "" || *clone == "" || (job == "build" && *github == "") {
 		return errors.New(usage)
 	}
 	repository := filepath.Base(*clone)
@@ -315,17 +313,11 @@ func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 		log.Printf("The signed build of %s is up to date, so this instance has nothing to do.", repository)
 		return nil
 	}
-	var held struct{ Parameters []struct{ Value string } }
 	if job == "build" {
-		if err := store.Client.Call("ssm", "AmazonSSM.GetParameters", map[string]any{"Names": []string{*tokenParameter}, "WithDecryption": true}, &held); err != nil {
-			return err
-		}
-		if len(held.Parameters) == 1 {
-			defer func() {
-				state, description := commitStatus(jobFailure)
-				jobFailure = errors.Join(jobFailure, githubrelease.Client{Token: held.Parameters[0].Value, HTTPClient: httpClient}.CreateCommitStatus(*github, commit, state, "CI", description))
-			}()
-		}
+		defer func() {
+			state, description := commitStatus(jobFailure)
+			jobFailure = errors.Join(jobFailure, recordStatusIfAppInstalled(store.Client, *github, commit, state, "CI", description))
+		}()
 	}
 	goRoot, err := trimmedOutput(command("/", []string{"GOTOOLCHAIN=" + goVersion}, "go", "env", "GOROOT"))
 	if err != nil {
@@ -405,11 +397,7 @@ func runCI(arguments []string, httpClient *http.Client) (jobFailure error) {
 		Built: time.Now().UTC().Truncate(time.Second)}, archiveFile); err != nil {
 		return err
 	}
-	if len(held.Parameters) == 0 {
-		log.Printf("Parameter Store lacks a GitHub token, so the job stops after publishing the build.")
-		return nil
-	}
-	return githubrelease.Client{Token: held.Parameters[0].Value, HTTPClient: httpClient}.CreateRelease(githubrelease.Release{
+	return createReleaseIfAppInstalled(store.Client, githubrelease.Release{
 		Repository:   *github,
 		Clones:       []string{*clone},
 		Dependencies: dependencies,
