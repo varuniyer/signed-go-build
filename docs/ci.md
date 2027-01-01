@@ -30,17 +30,14 @@ The commands read their configuration with [TOML-to-JSON](https://github.com/var
 
 `ci/stacks.toml` names the repositories that have a CI stack. Its `github_repositories` gives each CodeCommit repository's GitHub repository as OWNER/REPO, and its `fedora_release` the Fedora Cloud release of the instances' AMI. Edit it for your repositories.
 
-1. Register a [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/about-creating-github-apps), which publishes the releases and records the statuses. This address fills in a private App with write access to Contents and Commit statuses, once you put your GitHub name in place of each `OWNER`:
+1. Set up the [GitHub App](https://docs.github.com/en/apps/creating-github-apps/about-creating-github-apps/about-creating-github-apps) that publishes the releases and records the statuses:
    ```
-   https://github.com/settings/apps/new?name=OWNER-signed-go-build&url=https://github.com/OWNER&public=false&webhook_active=false&contents=write&statuses=write
+   go -C ci run . set-github-app
    ```
-   On the App's page, generate a private key, which your browser downloads, and install the App on the repositories that take releases. To add a repository later, add it to the App's installation.
-2. Store the key, with the App's client ID from the same page and the absolute path of the downloaded file:
-   ```
-   go -C ci run . set-github-app CLIENT_ID PRIVATE_KEY_FILE
-   ```
-   The command imports the key into KMS as `alias/signed-go-build-github-app`, where it signs and stays unreadable, and records the client ID in Parameter Store as `/signed-go-build/github-app/client-id`. It then asks GitHub for a token for each repository of `stacks.toml`, and names each one that the installation leaves out. Delete the downloaded file afterward. A rerun with the same key and client ID writes nothing. A run with a new key moves the alias to it and schedules the earlier key's deletion, after which you delete the earlier key on the App's page.
-3. Deploy the stacks:
+   The command prints the address at which you create the App and the steps to take on the App's page. The App is private and has write access to Contents and Commit statuses. The command makes the address from the owner of the GitHub repositories in `stacks.toml`. That owner must be your personal account. The command then asks for the App's client ID and the path of the private key that your browser downloaded. It imports the key into KMS as `alias/signed-go-build-github-app`, where it signs and stays unreadable, and records the client ID in Parameter Store as `/signed-go-build/github-app/client-id`. Last, it asks GitHub for a token for each repository of `stacks.toml`, and names each one that the installation leaves out. Delete the downloaded file afterward.
+
+   To add a repository later, add it to the App's installation. A rerun with the same key and client ID writes nothing. A run with a new key moves the alias to it and schedules the earlier key's deletion, after which you delete the earlier key on the App's page.
+2. Deploy the stacks:
    ```
    go -C ci run . deploy-stacks
    ```

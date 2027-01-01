@@ -1,9 +1,10 @@
 // Command ci holds the two commands that an operator runs for the CI stacks of the repositories in stacks.toml:
-// set-github-app stores the key of the GitHub App that publishes the releases, and deploy-stacks creates
+// set-github-app sets up the GitHub App that publishes the releases, and deploy-stacks creates
 // or updates each repository's stack of infrastructure.yaml.
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"crypto/rsa"
@@ -14,11 +15,14 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -77,6 +81,9 @@ const (
 const fedoraAccount = "125523088429"
 
 const cloudFormationVersion = "2010-05-15"
+
+// A release takes the first permission, and a commit's status the second.
+var appPermissions = []string{"contents", "statuses"}
 
 // storeApp imports the GitHub App's private key into KMS, unless the key's alias names that key already, and records
 // the App's client ID. It then takes a token for each GitHub repository, which shows that GitHub accepts the key.
@@ -195,7 +202,7 @@ func storeApp(client aws.Client, githubRepositories []string, clientID string, p
 		log.Printf("Parameter Store now holds the client ID as %s.", githubrelease.AppClientIDParameter)
 	}
 	for _, repository := range githubRepositories {
-		_, ok, err := githubrelease.RepositoryToken(client, repository, "contents", "statuses")
+		_, ok, err := githubrelease.RepositoryToken(client, repository, appPermissions...)
 		if err != nil {
 			return fmt.Errorf("The key and the client ID are stored, and the request for a token for %s failed. AWS can take minutes to show a new alias everywhere, so run the command again: %w", repository, err)
 		}
@@ -381,9 +388,52 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 	return nil
 }
 
+func setGitHubApp(client aws.Client, githubRepositories []string, operatorAnswers io.Reader) error {
+	owners := map[string]bool{}
+	for _, repository := range githubRepositories {
+		owners[path.Dir(repository)] = true
+	}
+	// GitHub installs a private App only on the account that owns it.
+	if len(owners) != 1 {
+		return fmt.Errorf("The GitHub repositories of stacks.toml must have one owner, and they have %d.", len(owners))
+	}
+	owner := slices.Collect(maps.Keys(owners))[0]
+	parameters := url.Values{"name": {owner + "-signed-go-build"}, "url": {"https://github.com/" + owner}, "public": {"false"}, "webhook_active": {"false"}}
+	for _, permission := range appPermissions {
+		parameters.Set(permission, "write")
+	}
+	log.Printf(`1. Open this address while you are signed in to GitHub as %s, and create the GitHub App:
+   https://github.com/settings/apps/new?%s
+2. On the App's page, generate a private key, which your browser downloads.
+3. Install the App on the repositories that take releases.`, owner, parameters.Encode())
+	answers := bufio.NewScanner(operatorAnswers)
+	ask := func(question string) (string, error) {
+		fmt.Fprint(log.Writer(), question+": ")
+		answers.Scan()
+		answer := strings.TrimSpace(answers.Text())
+		if answer == "" {
+			return "", errors.Join(errors.New("The command needs an answer to each question."), answers.Err())
+		}
+		return answer, nil
+	}
+	clientID, err := ask("Enter the client ID on the App's page")
+	if err != nil {
+		return err
+	}
+	privateKeyPath, err := ask("Enter the absolute path of the downloaded private key")
+	if err != nil {
+		return err
+	}
+	privateKeyFile, err := os.ReadFile(privateKeyPath)
+	if err != nil {
+		return err
+	}
+	return storeApp(client, githubRepositories, clientID, privateKeyFile)
+}
+
 func run(arguments []string) error {
-	if !(len(arguments) == 1 && arguments[0] == "deploy-stacks") && !(len(arguments) == 3 && arguments[0] == "set-github-app") {
-		return errors.New("Run the program as: go -C ci run . set-github-app CLIENT_ID PRIVATE_KEY_FILE, or as: go -C ci run . deploy-stacks")
+	if len(arguments) != 1 || (arguments[0] != "set-github-app" && arguments[0] != "deploy-stacks") {
+		return errors.New("Run the program as: go -C ci run . set-github-app|deploy-stacks")
 	}
 	held, err := readStacksConfiguration(stacksFile)
 	if err != nil {
@@ -411,11 +461,7 @@ func run(arguments []string) error {
 	if arguments[0] == "deploy-stacks" {
 		return deployStacks(client, held, func() { time.Sleep(5 * time.Second) })
 	}
-	privateKeyFile, err := os.ReadFile(arguments[2])
-	if err != nil {
-		return err
-	}
-	return storeApp(client, slices.Sorted(maps.Values(held.GitHubRepositories)), arguments[1], privateKeyFile)
+	return setGitHubApp(client, slices.Sorted(maps.Values(held.GitHubRepositories)), os.Stdin)
 }
 
 func main() {

@@ -11,7 +11,9 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"encoding/xml"
+	"errors"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"net/url"
@@ -357,6 +359,39 @@ func TestStoreAppImportsEachKeyOnceAndDeletesTheKeyThatItReplaces(t *testing.T) 
 	}
 	if store.Parameters[githubrelease.AppClientIDParameter] != "other" {
 		t.Errorf("Parameter Store holds %v.", store.Parameters)
+	}
+}
+
+func TestSetGitHubAppPrintsTheOwnersAddressBeforeItAsks(t *testing.T) {
+	var printed bytes.Buffer
+	log.SetOutput(&printed)
+	defer log.SetOutput(os.Stderr)
+	// The missing key file stops the command after its last question, so it sends AWS nothing.
+	err := setGitHubApp(aws.Client{}, []string{"owner/a", "owner/b"}, strings.NewReader("client\n"+t.TempDir()+"/missing.pem\n"))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("setGitHubApp returned %v.", err)
+	}
+	_, rest, _ := strings.Cut(printed.String(), "https://github.com/settings/apps/new?")
+	query, questions, _ := strings.Cut(rest, "\n")
+	parameters, err := url.ParseQuery(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, value := range map[string]string{"name": "owner-signed-go-build", "url": "https://github.com/owner", "public": "false", "webhook_active": "false", "contents": "write", "statuses": "write"} {
+		if parameters.Get(name) != value {
+			t.Errorf("The address holds %q as %s.", parameters.Get(name), name)
+		}
+	}
+	if !strings.Contains(questions, "Enter the client ID") || !strings.Contains(questions, "private key: ") {
+		t.Errorf("After the address the command printed %q.", questions)
+	}
+	for name, failure := range map[string]error{
+		"two owners":      setGitHubApp(aws.Client{}, []string{"one/a", "two/b"}, strings.NewReader("")),
+		"an empty answer": setGitHubApp(aws.Client{}, []string{"owner/a"}, strings.NewReader("\n")),
+	} {
+		if failure == nil {
+			t.Errorf("setGitHubApp accepted %s.", name)
+		}
 	}
 }
 
