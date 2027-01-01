@@ -333,6 +333,7 @@ func deployStacks(client aws.Client, held stacksConfiguration, pauseAndExportCre
 			return errors.New("Each repository of stacks.toml must follow its library modules, and the go.mod files of the remaining ones replace each other in a circle.")
 		}
 		repository := repositories[next]
+		dailyStart := time.Date(2027, time.January, 1, 22, 0, 0, 0, time.UTC).Add(time.Duration(len(deployedStacks)) * 20 * time.Minute)
 		deployedStacks[repository] = true
 		parameters := [][2]string{
 			{"Repository", repository},
@@ -340,6 +341,7 @@ func deployStacks(client aws.Client, held stacksConfiguration, pauseAndExportCre
 			{"SignedGoBuildRepository", signedGoBuildRepository},
 			{"GoCIChecksRepository", goCIChecksRepository},
 			{"ModuleRepositories", strings.Join(modules[repository], ",")},
+			{"DailySchedule", fmt.Sprintf("cron(%d %d * * ? *)", dailyStart.Minute(), dailyStart.Hour())},
 			{"VpcId", vpcs.IDs[0]},
 			// EC2 writes each creation date in one UTC form, so the dates sort as text.
 			{"ImageId", slices.MaxFunc(images.Images, func(a, b image) int { return strings.Compare(a.CreationDate, b.CreationDate) }).ID},

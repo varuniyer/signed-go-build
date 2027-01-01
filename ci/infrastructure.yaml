@@ -18,6 +18,9 @@ Parameters:
     Type: CommaDelimitedList
     Default: ''
     Description: The CodeCommit repositories of the repository's library modules, or nothing for a repository without one.
+  DailySchedule:
+    Type: String
+    Description: The EventBridge schedule expression of the daily run.
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: The default VPC, in which the launch templates start the instances.
@@ -636,7 +639,7 @@ Resources:
   DailyRule:
     Type: AWS::Events::Rule
     Properties:
-      ScheduleExpression: cron(0 22 * * ? *)
+      ScheduleExpression: !Ref DailySchedule
       Targets:
         - Id: run
           Arn: !Ref StateMachine

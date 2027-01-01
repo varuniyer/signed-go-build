@@ -433,11 +433,11 @@ func TestDeployStacksCreatesEachStackAfterItsModulesAndUpdatesOnlyAStackThatDiff
 		if !slices.Equal(region.writes[sent:], writes) {
 			t.Fatalf("%s sent the writes %v, and the test expected %v.", step, region.writes[sent:], writes)
 		}
-		for repository, expected := range map[string][2]string{"server": {"owner/server", "first-library,second-library"}, "first-library": {"owner/first", "second-library"}, "second-library": {"owner/second", ""}} {
+		for repository, expected := range map[string][3]string{"server": {"owner/server", "first-library,second-library", "cron(40 22 * * ? *)"}, "first-library": {"owner/first", "second-library", "cron(20 22 * * ? *)"}, "second-library": {"owner/second", "", "cron(0 22 * * ? *)"}} {
 			parameters := map[string]string{
 				"Repository": repository, "GitHubRepository": expected[0],
 				"SignedGoBuildRepository": "signed-go-build", "GoCIChecksRepository": "Go-CI-checks",
-				"ModuleRepositories": expected[1], "VpcId": "vpc-default", "ImageId": image,
+				"ModuleRepositories": expected[1], "DailySchedule": expected[2], "VpcId": "vpc-default", "ImageId": image,
 			}
 			if deployed := stackOf(repository); deployed.template != string(committed) || !maps.Equal(deployed.parameters, parameters) || !slices.Equal(deployed.capabilities, []string{"CAPABILITY_IAM"}) {
 				t.Fatalf("After %s the stack %s has the parameters %v and the capabilities %v, with a template of %d bytes.", step, deployed.name, deployed.parameters, deployed.capabilities, len(deployed.template))
