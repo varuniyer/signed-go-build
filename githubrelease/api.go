@@ -1,5 +1,5 @@
-// Package githubrelease creates GitHub releases whose notes list what changed since the previous release, and records
-// a commit's status.
+// Package githubrelease creates GitHub releases whose notes list what changed since the previous release, records a
+// commit's status, and takes the GitHub App's tokens for both.
 package githubrelease
 
 import (
@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const apiBase = "https://api.github.com/repos/"
+const (
+	apiHost = "https://api.github.com"
+	apiBase = apiHost + "/repos/"
+)
 
 // A Client calls GitHub's REST API under a token, which it sends only in the Authorization header.
 type Client struct {
