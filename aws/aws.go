@@ -121,7 +121,8 @@ func newResponseError(action string, response *http.Response) error {
 
 func (c Client) host(prefix string) string { return prefix + "." + c.Region + ".amazonaws.com" }
 
-// Call sends a request of an AWS JSON protocol, whose target names the action.
+// Call sends a request of an AWS JSON protocol, whose target names the action. A nil reply leaves the answer unread,
+// as for an action that AWS answers with an empty body.
 func (c Client) Call(service, target string, request, reply any) error {
 	body, err := json.Marshal(request)
 	if err != nil {
@@ -136,6 +137,9 @@ func (c Client) Call(service, target string, request, reply any) error {
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
 		return newResponseError(target, response)
+	}
+	if reply == nil {
+		return nil
 	}
 	return json.NewDecoder(response.Body).Decode(reply)
 }

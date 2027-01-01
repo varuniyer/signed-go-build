@@ -110,7 +110,7 @@ func storeTokens(client aws.Client, repositories []string, chooses func(reposito
 			log.Printf("Parameter Store already holds this token as %s, so it stays as it is.", tokenParameter(repository))
 			continue
 		}
-		if err := client.Call("ssm", "AmazonSSM.PutParameter", map[string]any{"Name": tokenParameter(repository), "Value": token, "Type": "SecureString", "Overwrite": true}, &struct{}{}); err != nil {
+		if err := client.Call("ssm", "AmazonSSM.PutParameter", map[string]any{"Name": tokenParameter(repository), "Value": token, "Type": "SecureString", "Overwrite": true}, nil); err != nil {
 			return err
 		}
 		log.Printf("Parameter Store now holds the token as %s.", tokenParameter(repository))
