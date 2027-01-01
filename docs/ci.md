@@ -24,7 +24,7 @@ Each instance installs `git` with `dnf`. [`ci/install-go`](../ci/install-go) the
 
 You need the CodeCommit repositories `signed-go-build` and the one to build, each with a `main` branch. You need the same commit on GitHub too, because the release tags it there.
 
-You also need the AWS CLI with a sign-in that can create IAM roles, because both commands below take its credentials. They work in the region of its configuration.
+You also need the AWS CLI with a sign-in that can create IAM roles, because both commands below take its credentials. They work in the region of its configuration. `deploy-stacks` takes the credentials again after each pause between two checks of a stack's status, so it can run longer than one session token lasts.
 
 The commands read their configuration with [TOML-to-JSON](https://github.com/varuniyer/TOML-to-JSON), whose checkout stands beside this repository's.
 

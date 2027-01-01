@@ -239,9 +239,9 @@ func describeStacks(client aws.Client, selection ...string) ([]stack, error) {
 }
 
 // stackAfterOperation returns the stack once CloudFormation has ended its operation on it.
-func stackAfterOperation(client aws.Client, name string, pause func()) (stack, error) {
+func stackAfterOperation(client *aws.Client, name string, pauseAndExportCredentials func() (aws.Credentials, error)) (stack, error) {
 	for {
-		stacks, err := describeStacks(client, "StackName", name)
+		stacks, err := describeStacks(*client, "StackName", name)
 		if err != nil {
 			return stack{}, err
 		}
@@ -251,7 +251,10 @@ func stackAfterOperation(client aws.Client, name string, pause func()) (stack, e
 		if !strings.HasSuffix(stacks[0].StackStatus, "_IN_PROGRESS") {
 			return stacks[0], nil
 		}
-		pause()
+		// A deployment of every stack can outlast one sign-in's session token.
+		if client.Credentials, err = pauseAndExportCredentials(); err != nil {
+			return stack{}, err
+		}
 	}
 }
 
@@ -279,7 +282,7 @@ func libraryModules(goMod []byte, githubRepositories map[string]string) []string
 
 // deployStacks creates the CI stack of each repository, or updates it when its template or one of the parameters
 // that the command passes differs. docs/ci.md states the order of the stacks.
-func deployStacks(client aws.Client, held stacksConfiguration, pause func()) error {
+func deployStacks(client aws.Client, held stacksConfiguration, pauseAndExportCredentials func() (aws.Credentials, error)) error {
 	repositories := slices.Sorted(maps.Keys(held.GitHubRepositories))
 	modules := map[string][]string{}
 	for _, repository := range repositories {
@@ -350,7 +353,7 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 		action, completed := "CreateStack", "CREATE_COMPLETE"
 		if slices.ContainsFunc(stacks, func(s stack) bool { return s.StackName == name }) {
 			action, completed = "UpdateStack", "UPDATE_COMPLETE"
-			deployed, err := stackAfterOperation(client, name, pause)
+			deployed, err := stackAfterOperation(&client, name, pauseAndExportCredentials)
 			if err != nil {
 				return err
 			}
@@ -376,7 +379,7 @@ func deployStacks(client aws.Client, held stacksConfiguration, pause func()) err
 		if err := client.CallQuery("cloudformation", cloudFormationVersion, action, nil, request...); err != nil {
 			return err
 		}
-		deployed, err := stackAfterOperation(client, name, pause)
+		deployed, err := stackAfterOperation(&client, name, pauseAndExportCredentials)
 		if err != nil {
 			return err
 		}
@@ -431,6 +434,21 @@ func setGitHubApp(client aws.Client, githubRepositories []string, operatorAnswer
 	return storeApp(client, githubRepositories, clientID, privateKeyFile)
 }
 
+// exportCredentials returns the credentials of the machine's AWS CLI, which renews a session token that is about to expire.
+func exportCredentials() (aws.Credentials, error) {
+	exported, err := exec.Command("aws", "configure", "export-credentials", "--format", "process").Output()
+	if err != nil {
+		return aws.Credentials{}, fmt.Errorf("The AWS CLI must be signed in, because the program takes its credentials from it: %w", err)
+	}
+	var credentials struct {
+		AccessKeyID     string `json:"AccessKeyId"`
+		SecretAccessKey string
+		SessionToken    *string
+	}
+	err = json.Unmarshal(exported, &credentials)
+	return aws.Credentials{AccessKeyID: credentials.AccessKeyID, SecretAccessKey: credentials.SecretAccessKey, SessionToken: credentials.SessionToken}, err
+}
+
 func run(arguments []string) error {
 	if len(arguments) != 1 || (arguments[0] != "set-github-app" && arguments[0] != "deploy-stacks") {
 		return errors.New("Run the program as: go -C ci run . set-github-app|deploy-stacks")
@@ -439,27 +457,20 @@ func run(arguments []string) error {
 	if err != nil {
 		return err
 	}
-	// The machine's AWS CLI holds the operator's sign-in. It prints the region of its configuration, and its
-	// credentials as a credential process's JSON.
 	region, err := exec.Command("aws", "configure", "get", "region").Output()
 	if err != nil {
 		return fmt.Errorf("The AWS CLI's configuration must name a region, because the program works in that region: %w", err)
 	}
-	exported, err := exec.Command("aws", "configure", "export-credentials", "--format", "process").Output()
+	credentials, err := exportCredentials()
 	if err != nil {
-		return fmt.Errorf("The AWS CLI must be signed in, because the program takes its credentials from it: %w", err)
-	}
-	var credentials struct {
-		AccessKeyID     string `json:"AccessKeyId"`
-		SecretAccessKey string
-		SessionToken    *string
-	}
-	if err := json.Unmarshal(exported, &credentials); err != nil {
 		return err
 	}
-	client := aws.Client{Region: strings.TrimSpace(string(region)), Credentials: aws.Credentials{AccessKeyID: credentials.AccessKeyID, SecretAccessKey: credentials.SecretAccessKey, SessionToken: credentials.SessionToken}, HTTPClient: http.DefaultClient}
+	client := aws.Client{Region: strings.TrimSpace(string(region)), Credentials: credentials, HTTPClient: http.DefaultClient}
 	if arguments[0] == "deploy-stacks" {
-		return deployStacks(client, held, func() { time.Sleep(5 * time.Second) })
+		return deployStacks(client, held, func() (aws.Credentials, error) {
+			time.Sleep(5 * time.Second)
+			return exportCredentials()
+		})
 	}
 	return setGitHubApp(client, slices.Sorted(maps.Values(held.GitHubRepositories)), os.Stdin)
 }

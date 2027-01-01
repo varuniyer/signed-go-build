@@ -41,6 +41,10 @@ type fakeStack struct {
 	statuses []string
 }
 
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (r roundTrip) RoundTrip(request *http.Request) (*http.Response, error) { return r(request) }
+
 // A fakeRegion answers CloudFormation and EC2, and its account every other service. DescribeStacks answers one
 // stack a page, so a caller finds a stack only when it reads every page.
 type fakeRegion struct {
@@ -398,6 +402,19 @@ func TestSetGitHubAppPrintsTheOwnersAddressBeforeItAsks(t *testing.T) {
 func TestDeployStacksCreatesEachStackAfterItsModulesAndUpdatesOnlyAStackThatDiffers(t *testing.T) {
 	region, client, held := newFakeRegion()
 	pauses := 0
+	// Each pause ends the sign-in before it, so a request under an older key fails.
+	signedInKey := client.Credentials.AccessKeyID
+	client.HTTPClient.Transport = roundTrip(func(request *http.Request) (*http.Response, error) {
+		if !strings.Contains(request.Header.Get("Authorization"), "Credential="+signedInKey+"/") {
+			return nil, errors.New("The request's sign-in has expired.")
+		}
+		return region.RoundTrip(request)
+	})
+	pauseAndExportCredentials := func() (aws.Credentials, error) {
+		pauses++
+		signedInKey = "id-" + strconv.Itoa(pauses)
+		return aws.Credentials{AccessKeyID: signedInKey, SecretAccessKey: "secret"}, nil
+	}
 	committed, err := os.ReadFile("infrastructure.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -409,7 +426,8 @@ func TestDeployStacksCreatesEachStackAfterItsModulesAndUpdatesOnlyAStackThatDiff
 	expect := func(step string, writes ...string) {
 		t.Helper()
 		sent := len(region.writes)
-		if err := deployStacks(client, held, func() { pauses++ }); err != nil {
+		client.Credentials.AccessKeyID = signedInKey
+		if err := deployStacks(client, held, pauseAndExportCredentials); err != nil {
 			t.Fatalf("%s returned %v.", step, err)
 		}
 		if !slices.Equal(region.writes[sent:], writes) {
@@ -445,7 +463,8 @@ func TestDeployStacksCreatesEachStackAfterItsModulesAndUpdatesOnlyAStackThatDiff
 	stackOf("first-library").parameters["GitHubRepository"] = "owner/another"
 	region.operationStatuses = []string{"UPDATE_IN_PROGRESS", "UPDATE_ROLLBACK_COMPLETE"}
 	sent := len(region.writes)
-	if err := deployStacks(client, held, func() {}); err == nil || !strings.Contains(err.Error(), "UPDATE_ROLLBACK_COMPLETE") || !slices.Equal(region.writes[sent:], []string{"UpdateStack signed-go-build-first-library"}) {
+	client.Credentials.AccessKeyID = signedInKey
+	if err := deployStacks(client, held, pauseAndExportCredentials); err == nil || !strings.Contains(err.Error(), "UPDATE_ROLLBACK_COMPLETE") || !slices.Equal(region.writes[sent:], []string{"UpdateStack signed-go-build-first-library"}) {
 		t.Fatalf("A deploy that CloudFormation rolled back returned %v after the writes %v.", err, region.writes[sent:])
 	}
 }
@@ -465,7 +484,7 @@ func TestDeployStacksStopsBeforeItsFirstWrite(t *testing.T) {
 	} {
 		region, client, held := newFakeRegion()
 		stop.change(region, &held)
-		if err := deployStacks(client, held, func() {}); err == nil || !strings.Contains(err.Error(), stop.failure) || len(region.writes) != 0 {
+		if err := deployStacks(client, held, nil); err == nil || !strings.Contains(err.Error(), stop.failure) || len(region.writes) != 0 {
 			t.Fatalf("A deploy with %s returned %v after the writes %v.", stop.name, err, region.writes)
 		}
 	}
